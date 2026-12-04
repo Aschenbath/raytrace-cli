@@ -42,6 +42,7 @@ const ARCHIVE = join(paths.home, 'archive');
 const SETUP_MARK = '/etc/raytace/cli-setup';
 // Lima's and the VM setup's own output, which is long: shown only when a step fails.
 const VM_LOG = join(paths.logs, 'sandbox-vm.log');
+const SETUP_COMMAND_TIMEOUT = 60_000;
 
 /** Local sandboxes this CLI made: id → {name, root, token, created}. */
 export function registry() {
@@ -69,9 +70,9 @@ const tail = (file, lines = 25) => { try { return readFileSync(file, 'utf8').tri
  * Runs limactl. `inherit` gives it the terminal (a shell); `log` sends its
  * output to the VM log instead, and on failure shows the log's last lines.
  */
-function limactl(args, { input, inherit = false, log = false, check = true } = {}) {
+function limactl(args, { input, inherit = false, log = false, check = true, timeoutMs } = {}) {
   let fd = null;
-  if (log) {
+  if (log || timeoutMs !== undefined) {
     mkdirSync(paths.logs, { recursive: true });
     fd = openSync(VM_LOG, 'a');
     writeFileSync(fd, `\n=== ${new Date().toISOString()} limactl ${args.join(' ')} ===\n`);
@@ -79,14 +80,23 @@ function limactl(args, { input, inherit = false, log = false, check = true } = {
   let result;
   try {
     result = spawnSync(limactlBinary(), args, {
-      input, stdio: inherit ? 'inherit' : [input === undefined ? 'ignore' : 'pipe', fd ?? 'pipe', fd ?? 'pipe'],
+      input, stdio: inherit ? 'inherit' : [input === undefined ? 'ignore' : 'pipe', log ? fd : 'pipe', log ? fd : 'pipe'],
       encoding: inherit || log ? undefined : 'utf8', maxBuffer: 64 * 1024 * 1024,
+      timeout: timeoutMs, killSignal: 'SIGKILL',
     });
+    if (fd !== null && !log) {
+      // The input can contain the viewer token; only child output belongs in the log.
+      writeFileSync(fd, result.stdout ?? '');
+      writeFileSync(fd, result.stderr ?? '');
+      if (result.error) writeFileSync(fd, `\n${result.error.message}\n`);
+    }
   } finally { if (fd !== null) closeSync(fd); }
-  if (result.error) throw result.error;
-  if (check && result.status !== 0) {
-    const detail = log ? `${tail(VM_LOG)}\n(full log: ${VM_LOG})` : String(result.stderr ?? '').trim().split('\n').slice(-6).join('\n');
-    throw new Error(`limactl ${args[0]} failed${detail ? `:\n${detail}` : ''}`);
+  if (result.error || (check && result.status !== 0)) {
+    const detail = log ? tail(VM_LOG) : String(result.stderr || result.stdout || '').trim().split(/[\r\n]+/).slice(-6).join('\n');
+    const reason = result.error?.code === 'ETIMEDOUT' ? `timed out after ${Math.round(timeoutMs / 1000)}s`
+      : result.error ? `could not run (${result.error.message})` : `failed (exit ${result.status})`;
+    const guidance = fd !== null ? `\nFull log: ${VM_LOG}\nRun \`raytrace doctor\`, then retry this command.` : '';
+    throw new Error(`limactl ${args[0]} ${reason}${detail ? `:\n${detail}` : ''}${guidance}`);
   }
   return result;
 }
@@ -103,7 +113,7 @@ export function deleteVm() {
 }
 
 export function vmStatus() {
-  const listed = limactl(['list', '--format', '{{.Name}} {{.Status}}']).stdout;
+  const listed = limactl(['list', '--format', '{{.Name}} {{.Status}}'], { timeoutMs: SETUP_COMMAND_TIMEOUT }).stdout;
   const line = listed.split('\n').find((row) => row.split(' ')[0] === VM);
   return line ? line.split(' ')[1] : null;
 }
@@ -143,25 +153,28 @@ async function ensureVm() {
     });
   }
   const version = setupVersion();
-  const installed = inVm(['cat', SETUP_MARK], { check: false }).stdout?.trim();
+  const installed = inVm(['cat', SETUP_MARK], { check: false, timeoutMs: SETUP_COMMAND_TIMEOUT }).stdout?.trim();
   if (installed !== version) await installInVm(version);
   // Through stdin: arguments are visible to every account in `ps`. Written each
   // time, so a new token or a rebuilt VM never leaves the viewer locked.
-  inVm(['sh', '-c', 'umask 077; cat > /etc/raytace/viewer-token'], { input: `${viewerTokenFor(ensureToken(paths.home))}\n` });
+  inVm(['sh', '-c', 'umask 077; cat > /etc/raytace/viewer-token'], {
+    input: `${viewerTokenFor(ensureToken(paths.home))}\n`, timeoutMs: SETUP_COMMAND_TIMEOUT,
+  });
 }
 
 async function installInVm(version) {
-  say(`Installing gVisor, the evidence collector and the sandbox image in the VM (a few minutes; progress in ${VM_LOG})...`);
-  inVm(['rm', '-rf', '/tmp/raytrace-sandbox-source']);
-  limactl(['shell', '--workdir', '/', VM, 'mkdir', '-p', '/tmp/raytrace-sandbox-source']);
-  limactl(['copy', '-r', `${SOURCE}/.`, `${VM}:/tmp/raytrace-sandbox-source/`]);
+  inVm(['rm', '-rf', '/tmp/raytrace-sandbox-source'], { timeoutMs: SETUP_COMMAND_TIMEOUT });
+  limactl(['shell', '--workdir', '/', VM, 'mkdir', '-p', '/tmp/raytrace-sandbox-source'], { timeoutMs: SETUP_COMMAND_TIMEOUT });
+  await runVmStep(limactlBinary(), ['copy', '-r', `${SOURCE}/.`, `${VM}:/tmp/raytrace-sandbox-source/`], {
+    stage: 'Copying the VM setup files', logFile: VM_LOG, say,
+  });
   // Only worker/sandbox is copied, not package.json: the core learns its version from this
   // (core.version()), which names the image it builds and what `projects.py version` reports.
-  inVm(['sh', '-c', 'cat > /tmp/raytrace-sandbox-source/VERSION'], { input: `${packageVersion()}\n` });
+  inVm(['sh', '-c', 'cat > /tmp/raytrace-sandbox-source/VERSION'], { input: `${packageVersion()}\n`, timeoutMs: SETUP_COMMAND_TIMEOUT });
   await runVmStep(limactlBinary(), ['shell', '--workdir', '/', VM, 'sudo', 'python3', '/tmp/raytrace-sandbox-source/setup.py'], {
     stage: 'Installing gVisor, the evidence collector and the sandbox image', logFile: VM_LOG, say,
   });
-  inVm(['sh', '-c', `echo ${version} > ${SETUP_MARK}`]);
+  inVm(['sh', '-c', `echo ${version} > ${SETUP_MARK}`], { timeoutMs: SETUP_COMMAND_TIMEOUT });
 }
 
 /** Transcripts reach the dashboard through the proxy's sandbox bridge. */

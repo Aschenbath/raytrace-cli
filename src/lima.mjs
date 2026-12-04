@@ -33,15 +33,18 @@ const MANAGED = join(paths.home, 'lima', LIMA_VERSION);
 const MANAGED_LIMACTL = join(MANAGED, 'bin', 'limactl');
 // What the sandbox VM forwards to this machine: the evidence viewer.
 const VIEWER_PORT = 8798;
+const PROBE_TIMEOUT = 10_000;
 
 function version(binary) {
-  const result = spawnSync(binary, ['--version'], { encoding: 'utf8' });
+  const result = spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: PROBE_TIMEOUT, killSignal: 'SIGKILL' });
   if (result.error || result.status !== 0) return null;
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout);
   return match ? match.slice(1).map(Number) : null;
 }
 const atLeast = (have, want) => have[0] > want[0] || (have[0] === want[0] && have[1] >= want[1]);
-const onPath = (name) => !spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], { stdio: 'ignore' }).status;
+const onPath = (name) => spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], {
+  stdio: 'ignore', timeout: PROBE_TIMEOUT, killSignal: 'SIGKILL',
+}).status === 0;
 
 /** The limactl to run, and where it came from; null when there is none yet. */
 export function findLima() {
@@ -58,12 +61,34 @@ export async function downloadLima(say) {
   const [name, sha256] = RELEASES[`${process.platform}-${process.arch}`];
   const url = `https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}/lima-${LIMA_VERSION}-${name}.tar.gz`;
   say(`Downloading Lima ${LIMA_VERSION} for ${name}...`);
-  let response;
-  try { response = await fetch(url, { signal: AbortSignal.timeout(300_000) }); } catch (error) {
-    throw new Error(`Could not download Lima (${error.message}). Check your connection, or install Lima yourself: https://lima-vm.io/docs/installation/`);
-  }
-  if (!response.ok) throw new Error(`Could not download Lima: HTTP ${response.status} from ${url}`);
-  const archive = Buffer.from(await response.arrayBuffer());
+  const started = Date.now();
+  const signal = AbortSignal.timeout(300_000);
+  let received = 0, total = 0, lastData = started;
+  const progress = setInterval(() => {
+    const amount = `${(received / 1048576).toFixed(1)} MiB`;
+    const fraction = total > 0 ? ` of ${(total / 1048576).toFixed(1)} MiB (${Math.floor(received * 100 / total)}%)` : '';
+    say(`Downloading Lima ${LIMA_VERSION}: ${Math.floor((Date.now() - started) / 1000)}s; ${amount}${fraction} received`
+      + `; no new data for ${Math.floor((Date.now() - lastData) / 1000)}s.`);
+  }, 10_000);
+  const chunks = [];
+  try {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+    total = Number(response.headers.get('content-length'));
+    if (!Number.isFinite(total) || total < 0) total = 0;
+    for await (const chunk of response.body) {
+      chunks.push(chunk);
+      received += chunk.length;
+      lastData = Date.now();
+    }
+  } catch (error) {
+    const timedOut = error.name === 'TimeoutError' || (signal.aborted && signal.reason?.name === 'TimeoutError');
+    const reason = timedOut ? 'timed out after 300s' : error.message;
+    throw new Error(`Could not download Lima (${reason}). Check your connection, run \`raytrace doctor\`, then retry this command. `
+      + 'You can also install Lima yourself: https://lima-vm.io/docs/installation/');
+  } finally { clearInterval(progress); }
+  const archive = Buffer.concat(chunks, received);
+  say(`Downloaded Lima (${(received / 1048576).toFixed(1)} MiB); checking its checksum.`);
   if (createHash('sha256').update(archive).digest('hex') !== sha256) {
     throw new Error(`The Lima download did not match its pinned checksum, so it was not used. Install Lima yourself: https://lima-vm.io/docs/installation/`);
   }
@@ -72,19 +97,29 @@ export async function downloadLima(say) {
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging, { recursive: true });
   const file = join(staging, 'lima.tar.gz');
-  writeFileSync(file, archive);
-  const unpacked = spawnSync('tar', ['-xzf', file, '-C', staging], { encoding: 'utf8' });
-  if (unpacked.status !== 0) throw new Error(`Could not unpack Lima: ${unpacked.stderr || unpacked.error?.message}`);
-  rmSync(file);
-  rmSync(MANAGED, { recursive: true, force: true });
-  renameSync(staging, MANAGED);
+  try {
+    writeFileSync(file, archive);
+    const unpacked = spawnSync('tar', ['-xzf', file, '-C', staging], {
+      encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL',
+    });
+    if (unpacked.status !== 0) {
+      const reason = unpacked.error?.code === 'ETIMEDOUT' ? 'timed out after 60s'
+        : unpacked.stderr || unpacked.error?.message || unpacked.signal || `exit ${unpacked.status}`;
+      throw new Error(`Could not unpack Lima: ${reason}. Run \`raytrace doctor\`, then retry this command.`);
+    }
+    rmSync(file);
+    rmSync(MANAGED, { recursive: true, force: true });
+    renameSync(staging, MANAGED);
+  } finally { rmSync(staging, { recursive: true, force: true }); }
   if (!version(MANAGED_LIMACTL)) throw new Error(`The downloaded Lima does not run on this machine (${MANAGED_LIMACTL}).`);
   say(`Lima ${LIMA_VERSION} is in ${MANAGED}`);
   return { binary: MANAGED_LIMACTL, version: LIMA_VERSION, source: 'managed' };
 }
 
 function macVersion() {
-  const shown = spawnSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).stdout?.trim() ?? '';
+  const shown = spawnSync('sw_vers', ['-productVersion'], {
+    encoding: 'utf8', timeout: PROBE_TIMEOUT, killSignal: 'SIGKILL',
+  }).stdout?.trim() ?? '';
   return shown.split('.').map(Number);
 }
 const qemu = () => (process.arch === 'arm64' ? 'qemu-system-aarch64' : 'qemu-system-x86_64');
