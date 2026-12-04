@@ -55,6 +55,25 @@ export function findLima() {
 }
 
 export const canDownload = () => Boolean(RELEASES[`${process.platform}-${process.arch}`]);
+/** Reads a Lima archive and reports interrupted downloads clearly. */
+export async function readLimaArchive(response, onChunk) {
+  try {
+    if (!onChunk) return Buffer.from(await response.arrayBuffer());
+    const chunks = [];
+    let received = 0;
+    for await (const chunk of response.body ?? []) {
+      chunks.push(chunk);
+      received += chunk.length;
+      onChunk(chunk);
+    }
+    return Buffer.concat(chunks, received);
+  } catch (error) {
+    throw new Error(
+      `Could not download Lima (${error.message}). Check your connection, or install Lima yourself: https://lima-vm.io/docs/installation/`,
+      { cause: error },
+    );
+  }
+}
 
 /** Lima's release for this machine, downloaded, checked and unpacked into ~/.raytrace/lima. */
 export async function downloadLima(say) {
@@ -70,24 +89,23 @@ export async function downloadLima(say) {
     say(`Downloading Lima ${LIMA_VERSION}: ${Math.floor((Date.now() - started) / 1000)}s; ${amount}${fraction} received`
       + `; no new data for ${Math.floor((Date.now() - lastData) / 1000)}s.`);
   }, 10_000);
-  const chunks = [];
+  let archive;
   try {
     const response = await fetch(url, { signal });
     if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
     total = Number(response.headers.get('content-length'));
     if (!Number.isFinite(total) || total < 0) total = 0;
-    for await (const chunk of response.body) {
-      chunks.push(chunk);
+    archive = await readLimaArchive(response, (chunk) => {
       received += chunk.length;
       lastData = Date.now();
-    }
+    });
   } catch (error) {
-    const timedOut = error.name === 'TimeoutError' || (signal.aborted && signal.reason?.name === 'TimeoutError');
-    const reason = timedOut ? 'timed out after 300s' : error.message;
+    const cause = error.cause ?? error;
+    const timedOut = cause.name === 'TimeoutError' || (signal.aborted && signal.reason?.name === 'TimeoutError');
+    const reason = timedOut ? 'timed out after 300s' : cause.message;
     throw new Error(`Could not download Lima (${reason}). Check your connection, run \`raytrace doctor\`, then retry this command. `
-      + 'You can also install Lima yourself: https://lima-vm.io/docs/installation/');
+      + 'You can also install Lima yourself: https://lima-vm.io/docs/installation/', { cause });
   } finally { clearInterval(progress); }
-  const archive = Buffer.concat(chunks, received);
   say(`Downloaded Lima (${(received / 1048576).toFixed(1)} MiB); checking its checksum.`);
   if (createHash('sha256').update(archive).digest('hex') !== sha256) {
     throw new Error(`The Lima download did not match its pinned checksum, so it was not used. Install Lima yourself: https://lima-vm.io/docs/installation/`);

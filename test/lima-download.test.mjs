@@ -95,7 +95,11 @@ test('a Lima body interruption has retry guidance and clears its heartbeat', asy
     })(),
     arrayBuffer: async () => { throw new Error('connection lost'); },
   }));
-  await assert.rejects(run(), /Could not download Lima.*connection lost.*raytrace doctor.*retry/s);
+  await assert.rejects(run(), (error) => {
+    assert.match(error.message, /Could not download Lima.*connection lost.*raytrace doctor.*retry/s);
+    assert.equal(error.cause?.message, 'connection lost');
+    return true;
+  });
   const count = messages.length;
   t.mock.timers.tick(30_000);
   assert.equal(messages.length, count);
