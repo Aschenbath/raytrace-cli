@@ -28,8 +28,10 @@ type SearchResult = {
   mode: 'events' | 'stats' | 'timechart'; errors?: string[]; error?: string;
   total?: number; hits?: Hit[]; summary?: { total: number; failed: number; mismatched: number; http_errors: number };
   histogram?: { t: number; total: number; failed: number }[];
+  histogramBucketMs?: number;
   facets?: Record<string, Facet[]>;
   rows?: Record<string, string | number | null>[]; agg?: string; by?: string | null; series?: string[];
+  seriesKeys?: string[];
 };
 
 const RANGES = [
@@ -58,9 +60,10 @@ function renderSnippet(text: string) {
 
 /** Replace (or append) one `field:value` filter in the query text. */
 function withFilter(query: string, field: string, value: string) {
-  const pattern = new RegExp(`(^|\\s)-?${field}:(\\S+)`, 'g');
+  const pattern = new RegExp(`(^|\\s)-?${field}:(?:"[^"]*"|\\S+)`, 'g');
   const cleaned = query.replace(pattern, ' ').replace(/\s+/g, ' ').trim();
-  return `${cleaned} ${field}:${value}`.trim();
+  const formatted = /[\s|]/.test(value) ? `"${value.replace(/"/g, '')}"` : value;
+  return `${cleaned} ${field}:${formatted}`.trim();
 }
 
 const when = (iso: string) => new Date(iso).toLocaleString(undefined,
@@ -157,7 +160,7 @@ export function SearchView({ initialQuery = '', onQuery, onOpenCall, onOpenTrace
 
   const summary = result?.summary;
   const histogram = (result?.histogram ?? []).map((row) => ({ ...row, other: Math.max(row.total - row.failed, 0) }));
-  const bucketMs = histogram.length > 1 ? histogram[1].t - histogram[0].t : 86_400_000;
+  const bucketMs = result?.histogramBucketMs ?? 86_400_000;
 
   return <section className="rt-view rt-search-view">
     <header className="rt-view-head"><div><span className="eyebrow">SEARCH</span><h1>What the agents did</h1></div></header>
@@ -273,8 +276,8 @@ export function SearchView({ initialQuery = '', onQuery, onOpenCall, onOpenTrace
 
     {result?.mode === 'timechart' && <div className="rt-search-chart">
       <StackedBars rows={(result.rows ?? []) as Record<string, number>[]} height={240}
-        series={(result.series ?? []).map((name, index) => ({ key: name, label: name, color: SERIES_COLORS[index % SERIES_COLORS.length] }))} />
-      <small>{(result.series ?? []).map((name, index) => <span key={name} className="rt-legend-item"><i style={{ background: SERIES_COLORS[index % SERIES_COLORS.length] }} />{name} </span>)}</small>
+        series={(result.series ?? []).map((name, index) => ({ key: result.seriesKeys?.[index] ?? name, label: name, color: SERIES_COLORS[index % SERIES_COLORS.length] }))} />
+      <small>{(result.series ?? []).map((name, index) => <span key={result.seriesKeys?.[index] ?? index} className="rt-legend-item"><i style={{ background: SERIES_COLORS[index % SERIES_COLORS.length] }} />{name} </span>)}</small>
       {!(result.rows ?? []).length && <p className="rt-empty">No events match.</p>}
     </div>}
 

@@ -1,6 +1,7 @@
 // Shared low-level /v1 HTTP client for @raytrace-cli/sdk.
 // Zero runtime dependencies (Node 20+ native fetch + zlib + crypto).
 import { gzipSync } from 'node:zlib';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -51,6 +52,34 @@ function writeOctal(buf, offset, length, value) {
  * Accepts a map of relative POSIX paths -> string | Uint8Array | Buffer.
  */
 export function buildTarGz(files) {
+  return buildTarGzWithModes(files);
+}
+
+/** Builds a multipart/form-data body with JSON `metadata` and `.tar.gz` `archive`. */
+export function buildMultipartSandboxBody(metadata, archive) {
+  const boundary = `----RayTraceSdkBoundary${randomBytes(12).toString('hex')}`;
+  const head1 = Buffer.from(
+    `--${boundary}\r\n`
+    + 'Content-Disposition: form-data; name="metadata"; filename="metadata.json"\r\n'
+    + 'Content-Type: application/json\r\n\r\n'
+    + JSON.stringify(metadata)
+    + '\r\n',
+    'utf8',
+  );
+  const head2 = Buffer.from(
+    `--${boundary}\r\n`
+    + 'Content-Disposition: form-data; name="archive"; filename="project.tar.gz"\r\n'
+    + 'Content-Type: application/gzip\r\n\r\n',
+    'utf8',
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat([head1, head2, Buffer.from(archive), tail]),
+  };
+}
+
+function buildTarGzWithModes(files, modes = new Map()) {
   const chunks = [];
   const entries = Object.entries(files || {});
   if (!entries.length) {
@@ -58,13 +87,13 @@ export function buildTarGz(files) {
   }
   for (const [rawPath, content] of entries) {
     const rel = String(rawPath).replace(/^\/+/, '');
-    if (!rel || rel.includes('..') || rel.length > 99) {
+    if (!rel || rel.split(/[\\/]/).includes('..') || Buffer.byteLength(rel, 'utf8') > 99) {
       throw new Error(`Invalid archive file path: ${rawPath}`);
     }
     const data = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const header = Buffer.alloc(512, 0);
-    header.write(rel, 0, Math.min(rel.length, 100), 'utf8');
-    writeOctal(header, 100, 8, 0o644);
+    header.write(rel, 0, 100, 'utf8');
+    writeOctal(header, 100, 8, modes.get(rawPath) ?? 0o644);
     writeOctal(header, 108, 8, 1000);
     writeOctal(header, 116, 8, 1000);
     writeOctal(header, 124, 12, data.length);
@@ -183,7 +212,8 @@ export async function archiveFromRepo(repo, { ref = undefined } = {}) {
 }
 
 export function archiveFromDirectory(dirPath) {
-  const files = {};
+  const files = Object.create(null);
+  const modes = new Map();
   function walk(absDir, relPrefix) {
     for (const entry of readdirSync(absDir, { withFileTypes: true })) {
       if (DEFAULT_EXCLUDED.has(entry.name)) continue;
@@ -194,14 +224,16 @@ export function archiveFromDirectory(dirPath) {
         walk(abs, rel);
       } else if (entry.isFile() && !isSecretFile(entry.name)) {
         const st = statSync(abs);
-        if (st.size <= 25 * 1024 * 1024) {
-          files[rel] = readFileSync(abs);
+        if (st.size > 25 * 1024 * 1024) {
+          throw new Error(`Project file ${rel} exceeds the 25 MiB size limit`);
         }
+        files[rel] = readFileSync(abs);
+        modes.set(rel, st.mode & 0o777);
       }
     }
   }
   walk(dirPath, '');
-  return buildTarGz(files);
+  return buildTarGzWithModes(files, modes);
 }
 
 export class RayTraceClient {

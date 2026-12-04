@@ -67,6 +67,49 @@ raytrace-cli/
 └── docs/                 # guides and screenshots
 ```
 
+## Internship challenge 🏆
+
+Merged contributions earn points on a public
+[leaderboard](https://github.com/RayTrace-Inc/RayTrace/discussions/185). The top 3
+get the chance to join the RayTrace team as remote, paid interns. The full
+announcement is [discussion #186](https://github.com/RayTrace-Inc/RayTrace/discussions/186).
+
+> [!IMPORTANT]
+> **Every pull request must state the points it claims.** Fill in the
+> **Points** section of the pull request template: how many points, and why
+> (which wanted issue it closes or is part of, or the bug it fixes). **Pull
+> requests that don't claim points will be closed without review.**
+>
+> The number you claim is a request, not a promise. A maintainer confirms
+> every pull request's points with a `points:N` label before it merges, and
+> may give fewer, including `points:0`.
+>
+> The **Points** check on every pull request enforces this. It fails until
+> the description claims points, and then until a maintainer adds the
+> `points:N` label.
+
+| Contribution | Points |
+|---|---|
+| A PR that closes a [`wanted`](https://github.com/RayTrace-Inc/RayTrace/issues?q=is%3Aissue+is%3Aopen+label%3Awanted) issue | that issue's `points:N` label (3, 5 or 10) |
+| Part of a wanted feature (`Part of #N` in the PR) | up to the feature's points, set by a maintainer with a `points:N` label on the PR |
+| A PR that closes a `bug` issue | 2 |
+| A bug report a maintainer labels `bug:confirmed` | 1 |
+| Any other merged PR | 1 |
+
+- A `points:N` label on a PR always wins. Maintainers use it for partial
+  credit, and `points:0` for PRs that don't add real value.
+- Link the issue: `Closes #N` gets the feature's points automatically.
+- Comment on a wanted issue before you start, so two people don't build the
+  same thing.
+- PRs merged from December 3, 2026 count. Maintainers' PRs, bots and PRs
+  that are not merged don't.
+
+The check is [`.github/workflows/points-check.yml`](.github/workflows/points-check.yml).
+The board is recomputed from GitHub by
+[`.github/workflows/leaderboard.yml`](.github/workflows/leaderboard.yml)
+(scoring in [`.github/scripts/leaderboard.mjs`](.github/scripts/leaderboard.mjs),
+settings in [`.github/leaderboard.json`](.github/leaderboard.json)).
+
 ## Where help is needed
 
 These are real gaps, already named in the README. If an issue for the one you
@@ -100,6 +143,9 @@ listed, open an issue before a large pull request.
 4. Run `npm test`, `npm run typecheck`, and `npm run build`.
 5. Open a pull request that says what changed and why, and links the issue.
    Screenshots help for dashboard changes.
+6. Fill in the template's **Points** section with the points you claim and
+   why. A pull request without it will be closed (see
+   [Internship challenge](#internship-challenge-)).
 
 ## Reporting bugs and proposing features
 

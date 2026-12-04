@@ -3,8 +3,10 @@ import { resolve } from 'node:path';
 import { paths } from './paths.mjs';
 import { openEvidenceStore } from '../proxy/evidence-store.mjs';
 import { readTraces } from '../proxy/trace-view.mjs';
+import { formatTraceHtml } from './export-html.mjs';
 
 const VERSION = '1.0.0';
+export const FORMATS = ['markdown', 'json', 'html'];
 
 function escapeHtml(str) {
   if (typeof str !== 'string') return '';
@@ -12,7 +14,7 @@ function escapeHtml(str) {
 }
 
 function safeCodeBlock(content, lang = '') {
-  const text = String(content ?? '');
+  const text = content !== null && typeof content === 'object' ? JSON.stringify(content, null, 2) : String(content ?? '');
   const matches = text.match(/`+/g) || [];
   let maxBackticks = 3;
   for (const m of matches) {
@@ -56,7 +58,7 @@ export function formatTraceJson(trace) {
           kind: e.kind,
           title: e.title,
           status: e.status,
-          timestamp: e.timestamp,
+          timestamp: e.time ?? e.timestamp,
           raw,
         };
       }),
@@ -118,7 +120,7 @@ export function formatTraceMarkdown(trace) {
       lines.push(`### ${escapeHtml(ev.title)}`);
       lines.push(`- **Kind:** \`${ev.kind}\``);
       lines.push(`- **Status:** \`${ev.status || 'unknown'}\``);
-      lines.push(`- **Timestamp:** ${ev.timestamp || 'unknown'}`);
+      lines.push(`- **Timestamp:** ${ev.time ?? ev.timestamp ?? 'unknown'}`);
 
       let rawObj = null;
       if (ev.raw) {
@@ -158,12 +160,12 @@ export function formatTraceMarkdown(trace) {
 
 export async function exportCommand(traceId, { format = 'markdown', output = null } = {}) {
   if (!traceId || !traceId.trim()) {
-    throw new Error('Trace ID is required. Usage: raytrace export <trace-id> [--format json|markdown] [--output <file>]');
+    throw new Error('Trace ID is required. Usage: raytrace export <trace-id> [--format json|markdown|html] [--output <file>]');
   }
   const cleanId = traceId.trim();
   const cleanFormat = format?.toLowerCase() ?? 'markdown';
-  if (cleanFormat !== 'markdown' && cleanFormat !== 'json') {
-    throw new Error(`Invalid format: ${format}. Expected 'markdown' or 'json'.`);
+  if (!FORMATS.includes(cleanFormat)) {
+    throw new Error(`Invalid format: ${format}. Expected 'markdown', 'json' or 'html'.`);
   }
 
   const dbPath = paths.database;
@@ -184,14 +186,20 @@ export async function exportCommand(traceId, { format = 'markdown', output = nul
     throw new Error(`Trace not found: ${cleanId}`);
   }
 
-  const content = cleanFormat === 'json' ? formatTraceJson(trace) : formatTraceMarkdown(trace);
+  const content = cleanFormat === 'json' ? formatTraceJson(trace)
+    : cleanFormat === 'html' ? formatTraceHtml(trace)
+      : formatTraceMarkdown(trace);
 
   if (output) {
     const outPath = resolve(output);
-    if (existsSync(outPath)) {
-      throw new Error(`File already exists: ${outPath}. Refusing to overwrite.`);
+    try {
+      writeFileSync(outPath, content, { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if (error.code === 'EEXIST') {
+        throw new Error(`File already exists: ${outPath}. Refusing to overwrite.`);
+      }
+      throw error;
     }
-    writeFileSync(outPath, content, { mode: 0o600 });
     return content;
   }
 

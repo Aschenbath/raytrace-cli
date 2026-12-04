@@ -22,98 +22,109 @@ On this machine:
   raytrace --version | -v                   print the installed version (a newer published one is
                                             noted on each command; RAYTRACE_NO_UPDATE_CHECK=1: don't)
 
-Get started in the cloud (preview):
+Get started in the cloud:
   1. raytrace auth login             sign in, or create your account, in the browser
   2. raytrace sandbox create         from a Git repository: upload it to a new sandbox
   3. raytrace connect <sandbox-id> --claude
                                      a terminal in it, with Claude Code running (or --codex)
 
-Cloud sandboxes:
+Authentication:
   raytrace auth login|status|logout         your RayTrace sign-in
-  raytrace sandbox create [--name <name>] [--size small|medium|large]
-                                            upload this Git repository to a new sandbox
-                                            (up to 200 MiB, 25 MiB a file, 20,000 files; default: small)
-  raytrace sandbox create --connect [--repo owner/name]
-                                            the same, then make it a clone of the repository's
-                                            GitHub origin (or --repo) that its agent can fetch
-                                            and push to raytrace/<id>/... branches; an org admin
-                                            connects GitHub on the account page first
-  raytrace sandbox repos [id] [--add owner/name] [--remove owner/name] [--connect]
-                                            the GitHub repositories its git may open; --connect
-                                            with one --add also makes /workspace a clone of it
-  raytrace connect [id] [--claude|--codex]  a terminal in it; with one sandbox the id is
-                                            optional (same as: raytrace sandbox shell [id]);
-                                            --claude or --codex starts that agent in it at
-                                            once, without approval prompts
-  raytrace --code <code>                    beta invite: redeem a code RayTrace gave you for one
-                                            free 3-day sandbox (signed in first; also: raytrace code <code>)
-  raytrace sandbox list
+  raytrace --code <code>                    redeem an invite/credit code (signed in first)
+
+Models and spend:
+  raytrace models [--json]                  RayTrace's models with billed prices (10% fee included)
+  raytrace usage [--days 30] [--scope team|me] [--json]
+                                            compute and model spend from your credit; inside a
+                                            sandbox on RayTrace's models: its spend against its cap
+
+Sandboxes (cloud or --local):
+  raytrace sandbox create [--local] [--name <name>] [--size small|medium|large]
+      [--env-profile <name>] [--connect [--repo owner/name]] [--yes]
+      [--model <id> [--model-policy pinned|catalog] [--max-model-spend 25|none]]
+                                            create a sandbox from the current Git repository
+                                            (--model: its agents run on RayTrace's models, billed
+                                            to your credit, instead of your own sign-in)
+  raytrace sandbox create --from-master <master> [--empty] [--name <name>]
+      [--size small|medium|large] [--env-profile <name>] [--connect [--repo owner/name]]
+                                            create a cloud sandbox from a published org master
+  raytrace sandbox create --from <parent-id> [--local] [--name <name>]
+      [--size small|medium|large] [--empty] [--inherit <scopes>]
+      [--inherit-git none|read|write] [--env-profile <name>] [--parent-turn <trace-id>]
+      [--model <id>|none] [--model-policy pinned|catalog] [--max-model-spend 25|none]
+                                            create a child sandbox from a parent (--inherit is an
+                                            exact comma-separated set: workspace, env, secrets,
+                                            auth, or none; defaults to workspace,env)
+  raytrace connect [id] [--local] [--claude|--codex]
+                                            open a shell (alias: raytrace sandbox shell [id]);
+                                            --claude or --codex launches that agent directly
+  raytrace sandbox list [--local]           list live sandboxes with status, master, env & lineage
   raytrace sandbox start [id] [--size small|medium|large]
                                             start a stopped or archived sandbox (optionally resize)
-  raytrace sandbox stop [id]
-  raytrace sandbox keep-alive [id]          pause the 15-minute idle auto-stop for 60 minutes
-  raytrace sandbox destroy [id] [--yes] [--keep-traces]
-                                            delete it; traces go too unless --keep-traces (paid plans)
+  raytrace sandbox stop [id]                stop a running sandbox while keeping its files
+  raytrace sandbox keep-alive [id]          pause cloud idle auto-stop for 60 minutes
+  raytrace sandbox destroy [id] [--yes] [--keep-traces | --delete-logs | --keep-logs]
+                                            delete a sandbox (cloud: --keep-traces on paid plans;
+                                            local: --keep-logs archives logs to ~/.raytrace/archive)
+  raytrace sandbox repos [id] [--add owner/name[:read|write] ...] [--remove owner/name ...] [--connect]
+                                            view or update attached GitHub repositories (cloud)
+  raytrace sandbox env-profile [id] [<profile> | --detach]
+                                            view, attach, or detach an Env Profile (cloud)
+  raytrace sandbox model [id] [<model-id> | none] [--model-policy pinned|catalog] [--max-model-spend 25|none]
+                                            show or change the models a cloud sandbox runs on
+                                            (none: back to your own sign-in)
+  raytrace sandbox usage [id] [--json]      compute and model spend, cap use, and its branch tree
+                                            with each branch's model and latest test result
+  raytrace sandbox files <name> [--restrict <path>] [--report <path>] [--clear <path>]
+                                            view or update file guardrails on a local sandbox
 
-Use from your editor's agent (VS Code, Cursor, Claude Code, any MCP client):
-  raytrace mcp                              MCP server on stdio: create, open, list, start, stop
-                                            and destroy local and cloud sandboxes, and run
-                                            commands in cloud ones. Add it to your editor as:
-                                            npx -y @raytrace-cli/cli@latest mcp
-                                            (Claude Code: claude mcp add --scope user raytrace
-                                             -- npx -y @raytrace-cli/cli@latest mcp)
+Master sandboxes (cloud, org-scoped /opt/env snapshots):
+  raytrace master list                      list org masters, versions, rebuild alerts & storage
+  raytrace master inspect <id-or-name>      show snapshot history, packages, setup script & sandbox
+  raytrace master create <name> [--size small|medium|large] [--description <text>]
+      [--default-env-profile <profile>] [--setup-script <script>]
+                                            create a master and start its setup sandbox
+  raytrace master publish <id-or-name> [--no-wait]
+                                            scan /opt/env, snapshot, back up, and promote version
+  raytrace master update <id-or-name> [--description <text>]
+      [--default-env-profile <profile> | --clear-default-env-profile] [--setup-script <script>]
+                                            update master metadata or defaults
+  raytrace master rollback <id-or-name> <version>
+                                            switch active version to an earlier ready snapshot
+  raytrace master delete <id-or-name> [--yes]
+                                            delete a master and its setup sandbox
 
-Local sandboxes (your project stays on this machine):
-  raytrace sandbox create --local [--name <name>] [--yes]
-                                            a copy of this Git repository in a gVisor sandbox
-                                            in a Linux VM here; the name defaults to the folder's.
-                                            Offers to download Lima if missing (--yes: no prompt)
-  raytrace connect <name> [--claude|--codex]
-                                            a terminal in it, optionally with that agent running
-  raytrace sandbox list --local
-  raytrace sandbox start|stop <name>
-  raytrace sandbox destroy <name> [--delete-logs | --keep-logs]
-                                            asks whether to delete its captured logs too;
-                                            kept logs move to ~/.raytrace/archive
-  raytrace sandbox files <name>             show the files the agent may not change (Restrict)
-                                            and the files whose every read is recorded (Report)
-  raytrace sandbox files <name> --restrict <path> | --report <path> | --clear <path>
-                                            change them; paths are from the project's root,
-                                            and each option can be repeated
-  Recorded commands, files and connections: raytrace open, then Sandbox evidence.
-  macOS and Linux; Windows is experimental. raytrace doctor shows what is missing.
+Env profiles (cloud, encrypted at rest, injected at exec time only):
+  raytrace env-profile list                 list usable env profiles (key names only)
+  raytrace env-profile create <name> [--from-file <path>] [--var KEY=VALUE ...]
+      [--description <text>] [--admin-only] create an encrypted env profile
+  raytrace env-profile update <id-or-name> [--set KEY=VALUE ...] [--unset KEY ...]
+      [--from-file <path>] [--description <text>] [--admin-only | --member-usable]
+                                            rotate keys, add/remove vars, or update metadata
+  raytrace env-profile delete <id-or-name> [--yes]
+                                            delete a profile and detach it from sandboxes
 
-Upload local evidences to RayTrace cloud (needs sign-in):
+Use from your editor's agent (VS Code, Cursor, Claude Code, Codex, any MCP client):
+  raytrace mcp                              MCP server on stdio (npx -y @raytrace-cli/cli@latest mcp)
+  raytrace codex [args...]                  launch Codex routed through your local RayTrace proxy
+
+Traces, sharing & PR reports:
   raytrace upload logs [--sandbox <name>] [--dry-run] [--yes]
-                                            gzip and upload a local sandbox's evidences;
-                                            they appear at https://app.raytracer.si
-  raytrace upload status                    your plan's evidences storage
-
-Export recorded traces:
-  raytrace export <trace-id>                view trace details in terminal as Markdown
-  raytrace export <trace-id> --format json  export trace structured as JSON
-  raytrace export <trace-id> --output <file>
-                                            save export to file with owner-only permissions
-
-Share recorded traces (time-limited cloud link):
-  raytrace share <trace-id> [--fork]        create a share link for peers
-  raytrace share --list                     list your active share links
-  raytrace share --revoke <share-id>        revoke an active share link
-
-Report a run on a pull request (commands and exit codes, files changed, cost):
-  raytrace report <trace-id>                print the comment (Markdown); secrets are hidden
-  raytrace report <trace-id> --pr <number>  post it with the GitHub CLI (gh), signed in as you;
-                                            run again to update the same comment
-      --sandbox <rtp-id>                    a cloud sandbox's run (needs sign-in)
-      --link                                add a share link (cloud runs; uses one of your
-                                            plan's share links, which expire)
-      --dry-run                             print what would be posted, post nothing
+                                            upload a local sandbox's evidence to https://app.raytracer.si
+  raytrace upload status                    show cloud evidence storage usage
+  raytrace export <trace-id> [--format markdown|json|html] [--output <file>]
+                                            export a recorded trace to Markdown, JSON or one HTML file
+  raytrace share <trace-id> [--fork]        create a time-limited cloud share link
+  raytrace share --list | --revoke <id>     list or revoke active share links
+  raytrace report <trace-id> [--pr <number>] [--sandbox <rtp-id>] [--link] [--dry-run]
+                                            generate or post a redacted PR summary via gh
 
 AI features in the dashboard (summaries, recaps, Chain of thought), on your own key:
   raytrace key                              which keys are set
-  raytrace key openrouter                   add your OpenRouter key (asked for, not echoed)
-  raytrace key typesafe                     optional: Jev ranking and command severity
-  raytrace key <name> --remove
+  raytrace key openrouter [--remove]        set or remove your OpenRouter key
+  raytrace key typesafe [--remove]          set or remove your TypeSafe (Jev) key
+  raytrace key local --url <url> --model <model> [--api-key <key>] [--remove]
+                                            set or remove a local OpenAI-compatible model for step summaries
 
 Your sign-in stays on this machine; raytrace auth logout removes it.`;
 
@@ -204,14 +215,49 @@ if (command === 'connect') {
   catch (error) { console.error(`raytrace connect: ${error.message}`); process.exit(1); }
 }
 
-// `raytrace key [openrouter|typesafe] [--remove]`: the keys the dashboard's AI features use.
+// `raytrace key [openrouter|typesafe|local]`: the keys/models the dashboard's AI features use.
 if (command === 'key') {
-  const args = rest.filter((arg) => arg !== '--remove');
-  if (rest.includes('--remove') && !args.length) { console.error('Usage: raytrace key <openrouter|typesafe> --remove'); process.exit(2); }
-  if (args.length > 1 || args[0]?.startsWith('-')) { console.error('Usage: raytrace key [openrouter|typesafe] [--remove]'); process.exit(2); }
+  const USAGE = 'Usage: raytrace key <openrouter|typesafe|local> [--url <url>] [--model <model>] [--api-key <key>] [--remove]';
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      strict: true,
+      allowPositionals: true,
+      options: {
+        remove: { type: 'boolean', default: false },
+        url: { type: 'string' },
+        model: { type: 'string' },
+        'api-key': { type: 'string' },
+      },
+    });
+  } catch {
+    console.error(USAGE);
+    process.exit(2);
+  }
+  const { values, positionals } = parsed;
+  if (values.remove && !positionals.length) { console.error(USAGE); process.exit(2); }
+  if (positionals.length > 1) { console.error(USAGE); process.exit(2); }
+  if (positionals[0] !== 'local' && (values.url || values.model || values['api-key'])) {
+    console.error(USAGE);
+    process.exit(2);
+  }
   const { keyCommand } = await import('../src/commands.mjs');
-  try { await keyCommand(args[0], { remove: rest.includes('--remove') }); process.exit(0); }
+  try { await keyCommand(positionals[0], values); process.exit(0); }
   catch (error) { console.error(`raytrace key: ${error.message}`); process.exit(1); }
+}
+
+// `raytrace models` and `raytrace usage`: RayTrace's models and what you spend (src/models.mjs).
+if (command === 'models' || command === 'usage') {
+  let parsed;
+  try {
+    parsed = parseArgs({ args: rest, strict: true, allowPositionals: false, options: command === 'models'
+      ? { json: { type: 'boolean' } }
+      : { json: { type: 'boolean' }, days: { type: 'string' }, scope: { type: 'string' } } });
+  } catch (error) { console.error(`${error.message}\n\nRun \`raytrace help\` for usage.`); process.exit(2); }
+  const models = await import('../src/models.mjs');
+  try { await (command === 'models' ? models.modelsCommand(parsed.values) : models.usageCommand(parsed.values)); process.exit(0); }
+  catch (error) { console.error(`raytrace ${command}: ${error.message}`); process.exit(error?.exitCode || 1); }
 }
 
 if (command === 'sandbox') {
@@ -233,9 +279,21 @@ if (command === 'sandbox') {
       repo: { type: 'string' },
       add: { type: 'string', multiple: true },
       remove: { type: 'string', multiple: true },
+      'env-profile': { type: 'string' },
+      detach: { type: 'boolean' },
+      'from-master': { type: 'string' },
+      from: { type: 'string' },
+      empty: { type: 'boolean' },
+      inherit: { type: 'string' },
+      'inherit-git': { type: 'string' },
+      'parent-turn': { type: 'string' },
+      model: { type: 'string' },
+      'model-policy': { type: 'string' },
+      'max-model-spend': { type: 'string' },
+      json: { type: 'boolean' },
     } });
   } catch (error) { console.error(`${error.message}\n\nRun \`raytrace help\` for usage.`); process.exit(2); }
-  const [sub, id] = parsed.positionals;
+  const [sub, id, extraArg] = parsed.positionals;
   if (sub === 'destroy' && parsed.values['delete-logs'] && parsed.values['keep-logs']) {
     console.error('raytrace sandbox destroy: Pick one: --delete-logs or --keep-logs.'); process.exit(2);
   }
@@ -249,12 +307,93 @@ if (command === 'sandbox') {
     destroy: () => sandbox.destroy(id, parsed.values),
     files: () => sandbox.files(id, parsed.values),
     repos: () => sandbox.repos(id, parsed.values),
+    'env-profile': () => sandbox.envProfile(id, extraArg, parsed.values),
+    model: async () => {
+      // `sandbox model claude-sonnet` names a model, not a sandbox: then the only sandbox is meant.
+      const [sid, modelArg] = id && !id.startsWith('rtp-') && extraArg === undefined ? [undefined, id] : [id, extraArg];
+      return (await import('../src/models.mjs')).sandboxModel(await sandbox.pickId(sid), modelArg, parsed.values);
+    },
+    usage: async () => (await import('../src/models.mjs')).sandboxUsage(await sandbox.pickId(id), parsed.values),
   };
   const action = actions[sub];
   if (!sub) { console.error(SANDBOX_HELP); process.exit(2); }
   if (!action) { console.error(unknownCommand(sub, Object.keys(actions), 'sandbox')); process.exit(2); }
   try { await action(); process.exit(0); }
-  catch (error) { console.error(`raytrace sandbox ${sub}: ${error.message}`); process.exit(1); }
+  catch (error) { console.error(`raytrace sandbox ${sub}: ${error.message}`); process.exit(error?.exitCode || 1); }
+}
+
+if (command === 'master') {
+  const usage = 'Usage: raytrace master list | inspect <id-or-name> | create <name> [...] | publish <id-or-name> [--no-wait] | update <id-or-name> [...] | rollback <id-or-name> <version> | delete <id-or-name> [--yes]';
+  let parsed;
+  try {
+    parsed = parseArgs({ args: rest, strict: true, allowPositionals: true, options: {
+      yes: { type: 'boolean', short: 'y' },
+      name: { type: 'string' },
+      size: { type: 'string' },
+      description: { type: 'string' },
+      'default-env-profile': { type: 'string' },
+      'clear-default-env-profile': { type: 'boolean' },
+      'setup-script': { type: 'string' },
+      'no-wait': { type: 'boolean' },
+      version: { type: 'string' },
+      local: { type: 'boolean' },
+    } });
+  } catch (error) { console.error(`${error.message}\n\n${usage}`); process.exit(2); }
+  if (parsed.values.local) {
+    console.error('raytrace master: Master sandboxes require a hosted RayTrace account and apply to cloud sandboxes only; omit --local.');
+    process.exit(2);
+  }
+  const [sub, target, extraArg, ...extra] = parsed.positionals;
+  if (!sub || extra.length) { console.error(usage); process.exit(2); }
+  const masterMod = await import('../src/master.mjs');
+  const actions = {
+    list: () => masterMod.listMasters(),
+    inspect: () => masterMod.inspectMaster(target),
+    create: () => masterMod.createMaster(target, parsed.values),
+    publish: () => masterMod.publishMaster(target, parsed.values),
+    update: () => masterMod.updateMaster(target, parsed.values),
+    rollback: () => masterMod.rollbackMaster(target, extraArg, parsed.values),
+    delete: () => masterMod.deleteMaster(target, parsed.values),
+  };
+  const action = actions[sub];
+  if (!action) { console.error(unknownCommand(sub, Object.keys(actions), 'master')); process.exit(2); }
+  try { await action(); process.exit(0); }
+  catch (error) { console.error(`raytrace master ${sub}: ${error.message}`); process.exit(error?.exitCode || 1); }
+}
+
+if (command === 'env-profile') {
+  const usage = 'Usage: raytrace env-profile list | create <name> [--from-file <path>] [--var KEY=VALUE ...] [--description <text>] [--admin-only] | update <id-or-name> [--set KEY=VALUE ...] [--unset KEY ...] [--from-file <path>] [--description <text>] [--admin-only | --member-usable] | delete <id-or-name> [--yes]';
+  let parsed;
+  try {
+    parsed = parseArgs({ args: rest, strict: true, allowPositionals: true, options: {
+      yes: { type: 'boolean', short: 'y' },
+      description: { type: 'string' },
+      'admin-only': { type: 'boolean' },
+      'member-usable': { type: 'boolean' },
+      'from-file': { type: 'string' },
+      var: { type: 'string', multiple: true },
+      set: { type: 'string', multiple: true },
+      unset: { type: 'string', multiple: true },
+      local: { type: 'boolean' },
+    } });
+  } catch (error) { console.error(`${error.message}\n\n${usage}`); process.exit(2); }
+  if (parsed.values.local) {
+    console.error('raytrace env-profile: Env profiles require a hosted RayTrace account and apply to cloud sandboxes only; omit --local.');
+    process.exit(2);
+  }
+  const [sub, target, ...extra] = parsed.positionals;
+  if (!sub || extra.length) { console.error(usage); process.exit(2); }
+  const envMod = await import('../src/env-profile.mjs');
+  const actions = {
+    list: () => envMod.listEnvProfiles(),
+    create: () => envMod.createEnvProfile(target, parsed.values),
+    update: () => envMod.updateEnvProfile(target, parsed.values),
+    delete: () => envMod.deleteEnvProfile(target, parsed.values),
+  };
+  const action = actions[sub];
+  if (!action) { console.error(unknownCommand(sub, Object.keys(actions), 'env-profile')); process.exit(2); }
+  try { await action(); process.exit(0); }
+  catch (error) { console.error(`raytrace env-profile ${sub}: ${error.message}`); process.exit(error?.exitCode || 1); }
 }
 
 if (command === 'upload') {
@@ -287,17 +426,17 @@ if (command === 'export') {
       output: { type: 'string' },
     } });
   } catch (error) {
-    console.error(`${error.message}\n\nUsage: raytrace export <trace-id> [--format json|markdown] [--output <file>]`);
+    console.error(`${error.message}\n\nUsage: raytrace export <trace-id> [--format json|markdown|html] [--output <file>]`);
     process.exit(2);
   }
   const [traceId, ...extra] = parsed.positionals;
   if (!traceId || extra.length > 0) {
-    console.error('Usage: raytrace export <trace-id> [--format json|markdown] [--output <file>]');
+    console.error('Usage: raytrace export <trace-id> [--format json|markdown|html] [--output <file>]');
     process.exit(2);
   }
   const format = parsed.values.format ?? 'markdown';
-  if (format !== 'markdown' && format !== 'json') {
-    console.error(`Invalid format: ${format}. Expected 'markdown' or 'json'.`);
+  if (!['markdown', 'json', 'html'].includes(format)) {
+    console.error(`Invalid format: ${format}. Expected 'markdown', 'json' or 'html'.`);
     process.exit(2);
   }
   const { exportCommand } = await import('../src/export.mjs');
@@ -404,7 +543,7 @@ const actions = {
 const run = actions[command];
 
 if (!run) {
-  const names = [...Object.keys(actions), 'auth', 'code', 'codex', 'connect', 'export', 'help', 'hook', 'key', 'mcp', 'report', 'sandbox', 'share', 'upload'];
+  const names = [...Object.keys(actions), 'auth', 'code', 'codex', 'connect', 'env-profile', 'export', 'help', 'hook', 'key', 'master', 'mcp', 'report', 'sandbox', 'share', 'upload'];
   console.error(unknownCommand(command, names)); process.exit(2);
 }
 try { await run(); }

@@ -8,6 +8,7 @@
 // that records its Claude Code sessions. Requests carry your `raytrace auth
 // login` token; RAYTRACE_API_KEY overrides it for a server running without
 // accounts (development).
+import { describeModel, modelFields, modelHeaders } from './models.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { lstatSync } from 'node:fs';
@@ -23,6 +24,55 @@ import { AGENTS } from './agents.mjs';
 import { ACCOUNT_URL, connectScript, githubRepo, localRepo, pushPrefix } from './github.mjs';
 
 const say = (line = '') => console.log(line);
+
+export class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.exitCode = 2;
+  }
+}
+
+const VALID_INHERIT_SCOPES = new Set(['workspace', 'env', 'secrets', 'auth', 'none']);
+
+/** Parses exact-set `--inherit <scopes>` semantics for `raytrace sandbox create --from <parent>`.
+ * - Omitted: defaults to `workspace,env` (or `env` only with `--empty`).
+ * - Provided: exact set (replaces defaults).
+ * - Rejects `--empty` + `workspace`, `none` + any other scope, unknown scopes, and `secrets` on `--local` with exit code 2. */
+export function parseInheritScopes({ inherit, empty = false, local: isLocalMode = false } = {}) {
+  if (inherit === undefined || inherit === null) {
+    return { workspace: !empty, env: true, secrets: false, auth: false };
+  }
+  const raw = Array.isArray(inherit) ? inherit.join(',') : String(inherit);
+  const parts = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!parts.length) {
+    throw new UsageError('--inherit requires at least one scope: workspace, env, secrets, auth, or none.');
+  }
+  const seen = new Set();
+  for (const scope of parts) {
+    if (!VALID_INHERIT_SCOPES.has(scope)) {
+      throw new UsageError(`Unknown --inherit scope "${scope}". Choose from: workspace, env, secrets, auth, none.`);
+    }
+    seen.add(scope);
+  }
+  if (seen.has('none') && seen.size > 1) {
+    throw new UsageError('--inherit none cannot be combined with any other scope.');
+  }
+  if (empty && seen.has('workspace')) {
+    throw new UsageError('--empty cannot be combined with --inherit workspace.');
+  }
+  if (isLocalMode && seen.has('secrets')) {
+    throw new UsageError('Env profiles (secrets) apply to cloud sandboxes only; omit secrets when using --local.');
+  }
+  if (seen.has('none')) {
+    return { workspace: false, env: false, secrets: false, auth: false };
+  }
+  return {
+    workspace: seen.has('workspace'),
+    env: seen.has('env'),
+    secrets: seen.has('secrets'),
+    auth: seen.has('auth'),
+  };
+}
 // What one project upload may be. RayTrace's API holds the dashboard's folder
 // upload to the same numbers and checks them again; saying so here saves the upload.
 const MIB = 1024 * 1024;
@@ -36,9 +86,10 @@ const ID = /^rtp-[a-f0-9]{32}$/;
 // sandbox), and files that usually hold credentials.
 const EXCLUDED = new Set(['.git', '.raytace', '.raytrace', '.ssh', '.aws', '.azure', '.config', '.claude', 'node_modules', '.venv',
   '__pycache__', '.next', '.vinext', 'dist', 'coverage', '.wrangler', '.DS_Store']);
+// Lowercase only: packable() compares the lowercased file name.
 const SECRET_NAMES = new Set([
-  '.npmrc', '.netrc', '.pypirc', '.htpasswd', '.dockercfg', 'credentials', 'credentials.json', 'credentials.ini',
-  'auth.json', 'service-account.json', 'service_account.json', 'serviceAccountKey.json',
+  '.npmrc', '.netrc', '.pypirc', '.htpasswd', '.dockercfg', '.git-credentials', 'credentials', 'credentials.json', 'credentials.ini',
+  'auth.json', 'service-account.json', 'service_account.json', 'serviceaccountkey.json',
   'client_secret.json', 'client_secrets.json', 'token.json', 'id_rsa', 'id_dsa', 'id_ecdsa',
   'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk', 'known_hosts',
 ]);
@@ -102,7 +153,7 @@ export function checkId(id) {
   return id;
 }
 
-async function pickId(id) {
+export async function pickId(id) {
   if (id) return checkId(id);
   const live = await liveSandboxes();
   if (live.length === 1) return live[0].id;
@@ -171,10 +222,58 @@ export function formatActionError(error) {
   return error;
 }
 
-/** Create a cloud sandbox from a packed project. A credit refusal comes back
- * as an ApiError (see isCreditRefusal) for the caller to decide on. */
-export function upload(archive, name, useCredit, size = null) {
-  const headers = { 'content-type': 'application/gzip', 'x-raytrace-name': name.replace(/[^A-Za-z0-9._ -]/g, '-').slice(0, 100) };
+/** Builds a multipart/form-data payload carrying JSON `metadata` and `.tar.gz` `archive`. */
+export function buildMultipartUpload(metadata, archive) {
+  const boundary = `----RayTraceBoundary${randomBytes(12).toString('hex')}`;
+  const head1 = Buffer.from(
+    `--${boundary}\r\n`
+    + 'Content-Disposition: form-data; name="metadata"; filename="metadata.json"\r\n'
+    + 'Content-Type: application/json\r\n\r\n'
+    + JSON.stringify(metadata)
+    + '\r\n',
+    'utf8',
+  );
+  const head2 = Buffer.from(
+    `--${boundary}\r\n`
+    + 'Content-Disposition: form-data; name="archive"; filename="project.tar.gz"\r\n'
+    + 'Content-Type: application/gzip\r\n\r\n',
+    'utf8',
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat([head1, head2, Buffer.from(archive), tail]),
+  };
+}
+
+/** Create a cloud sandbox from a packed project (or empty JSON body when `archive` is null
+ * and `master` is provided). A credit refusal comes back as an ApiError. */
+export function upload(archive, name, useCredit, size = null, envProfile = null, master = null, model = {}) {
+  const cleanName = name.replace(/[^A-Za-z0-9._ -]/g, '-').slice(0, 100);
+  if (!archive) {
+    const metadata = {
+      name: cleanName,
+      ...(size ? { size } : {}),
+      ...(master ? { master } : {}),
+      ...(envProfile ? { env_profile: envProfile } : {}),
+      ...(useCredit ? { beta_credit: true } : {}),
+      ...model,
+    };
+    return call('POST', '/v1/sandboxes', { body: JSON.stringify(metadata), headers: JSON_HEADERS });
+  }
+  if (envProfile || master) {
+    const metadata = {
+      name: cleanName,
+      ...(size ? { size } : {}),
+      ...(master ? { master } : {}),
+      ...(envProfile ? { env_profile: envProfile } : {}),
+      ...(useCredit ? { beta_credit: true } : {}),
+      ...model,
+    };
+    const { contentType, body } = buildMultipartUpload(metadata, archive);
+    return call('POST', '/v1/sandboxes', { body, headers: { 'content-type': contentType } });
+  }
+  const headers = { 'content-type': 'application/gzip', 'x-raytrace-name': cleanName, ...modelHeaders(model) };
   if (size) headers['x-raytrace-size'] = size;
   if (useCredit) headers['x-raytrace-beta-credit'] = '1';
   return call('POST', '/v1/sandboxes', { body: archive, headers });
@@ -226,12 +325,50 @@ function hereFor(repo) {
   return here.repo && here.repo.toLowerCase() === repo.toLowerCase() ? { commit: here.commit, ref: here.ref } : {};
 }
 
+/** Extracts the `owner/name` string from either a bare string or `{ repo, mode }` object. */
+export function repoNameOf(entry) {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && typeof entry.repo === 'string') return entry.repo;
+  return '';
+}
+
+/** Normalizes an attached repo entry into `{ repo, mode }`. */
+function normalizeRepoEntry(entry) {
+  if (typeof entry === 'string') return { repo: entry, mode: 'write' };
+  return { repo: entry.repo, mode: entry.mode === 'read' ? 'read' : 'write' };
+}
+
+/** Parses `owner/name`, `owner/name:read`, `owner/name:write`, or a GitHub URL. */
+export function parseRepoSpec(spec) {
+  const raw = String(spec ?? '').trim();
+  const modeMatch = raw.match(/^(.*):(read|write)$/i);
+  if (modeMatch) {
+    const repo = githubRepo(modeMatch[1]);
+    if (repo) return { repo, mode: modeMatch[2].toLowerCase() };
+  }
+  const repo = githubRepo(raw);
+  if (!repo) throw new Error(`Not a GitHub repository: ${spec} (use owner/name or owner/name:read)`);
+  return { repo, mode: 'write' };
+}
+
+/** Emits bare strings when all repos are write (back-compat), or `{ repo, mode }` objects when any is read-only. */
+function serializeRepos(entries) {
+  const hasRead = entries.some((e) => e.mode === 'read');
+  return hasRead ? entries.map(({ repo, mode }) => ({ repo, mode })) : entries.map(({ repo }) => repo);
+}
+
 /** Attaches `repo` to a cloud sandbox (keeping what is attached), then makes its /workspace a clone of it.
  * Says what was done: "/workspace ... is a clone of ... on branch ...", or why it was left as it was. */
-export async function connectRepo(id, repo, { ref, commit } = {}) {
+export async function connectRepo(id, repoSpec, { ref, commit } = {}) {
+  const { repo, mode } = typeof repoSpec === 'string' ? parseRepoSpec(repoSpec) : normalizeRepoEntry(repoSpec);
   const script = connectScript({ repo, sandboxId: id, ref, commit });
-  const attached = await attachedRepos(id);
-  if (!attached.some((other) => other.toLowerCase() === repo.toLowerCase())) await setRepos(id, [...attached, repo]);
+  const attached = (await attachedRepos(id)).map(normalizeRepoEntry).filter((e) => e.repo);
+  const existing = attached.find((other) => other.repo.toLowerCase() === repo.toLowerCase());
+  if (!existing) {
+    await setRepos(id, serializeRepos([...attached, { repo, mode }]));
+  } else if (existing.mode !== mode) {
+    await setRepos(id, serializeRepos(attached.map((e) => (e.repo.toLowerCase() === repo.toLowerCase() ? { repo, mode } : e))));
+  }
   const job = await runInSandbox(id, script);
   if (job.exit_code !== 0) throw new Error(String(job.stderr || job.stdout || `the setup command ended ${job.state}`).trim());
   const branch = String(job.stdout ?? '').match(/on branch (\S+)\./)?.[1];
@@ -241,23 +378,33 @@ export async function connectRepo(id, repo, { ref, commit } = {}) {
 
 const pushRule = (id) => `Agents in it push only to ${pushPrefix(id)}<branch>; any other branch, main included, is refused.`;
 
-/** `raytrace sandbox repos [id] [--add owner/name ...] [--remove owner/name ...] [--connect]` */
+/** `raytrace sandbox repos [id] [--add owner/name[:read|write] ...] [--remove owner/name ...] [--connect]` */
 export async function repos(id, flags = {}) {
   if (flags.local || (id && local.isLocal(id))) throw new Error('GitHub repositories attach to cloud sandboxes only.');
-  const names = (given = []) => given.map((repo) => githubRepo(repo) ?? (() => { throw new Error(`Not a GitHub repository: ${repo} (use owner/name)`); })());
-  const add = names(flags.add), remove = names(flags.remove);
+  const add = (flags.add || []).map(parseRepoSpec);
+  const remove = (flags.remove || []).map((raw) => {
+    const parsed = parseRepoSpec(raw);
+    return parsed.repo;
+  });
   if (flags.connect && (add.length !== 1 || remove.length)) {
     throw new Error('--connect makes /workspace a clone of one repository: give it exactly one --add owner/name.');
   }
   const targetId = await pickId(id);
   let list;
   if (flags.connect) {
-    say(await connectRepo(targetId, add[0], hereFor(add[0])));
+    say(await connectRepo(targetId, add[0], hereFor(add[0].repo)));
     list = await attachedRepos(targetId);
   } else if (add.length || remove.length) {
-    const same = (a) => (b) => a.toLowerCase() === b.toLowerCase();
-    const current = await attachedRepos(targetId);
-    list = await setRepos(targetId, [...current.filter((repo) => !remove.some(same(repo))), ...add.filter((repo) => !current.some(same(repo)))]);
+    const removeSet = new Set(remove.map((r) => r.toLowerCase()));
+    const merged = (await attachedRepos(targetId))
+      .map(normalizeRepoEntry)
+      .filter((entry) => entry.repo && !removeSet.has(entry.repo.toLowerCase()));
+    for (const entry of add) {
+      const idx = merged.findIndex((existing) => existing.repo.toLowerCase() === entry.repo.toLowerCase());
+      if (idx >= 0) merged[idx] = { repo: merged[idx].repo, mode: entry.mode };
+      else merged.push(entry);
+    }
+    list = await setRepos(targetId, serializeRepos(merged));
   } else {
     list = await attachedRepos(targetId);
   }
@@ -266,33 +413,152 @@ export async function repos(id, flags = {}) {
     return;
   }
   say(`GitHub repositories ${targetId} may open:`);
-  for (const repo of list) say(`  ${repo}`);
+  for (const entry of list) {
+    if (typeof entry === 'string') say(`  ${entry}`);
+    else if (entry && typeof entry === 'object') say(`  ${entry.repo}${entry.mode === 'read' ? '  (read-only)' : ''}`);
+  }
   say(pushRule(targetId));
 }
 
+const GIT_INHERIT_MODES = ['none', 'read', 'write'];
+
+async function createFromParent(parentRef, flags = {}) {
+  const isLocalBranch = Boolean(flags.local || local.isLocal(parentRef));
+  const scopes = parseInheritScopes({ inherit: flags.inherit, empty: Boolean(flags.empty), local: isLocalBranch });
+  const model = modelFields(flags, { branch: true });
+  if (isLocalBranch && Object.keys(model).length) {
+    throw new UsageError('RayTrace models run in cloud sandboxes only: omit --model, --model-policy and --max-model-spend with --local.');
+  }
+  if (isLocalBranch) {
+    if (flags['inherit-git'] && String(flags['inherit-git']).trim().toLowerCase() !== 'none') {
+      throw new UsageError('--inherit-git applies to cloud sandboxes only.');
+    }
+    if (flags['env-profile']) {
+      throw new UsageError('Env profiles require a hosted RayTrace account and apply to cloud sandboxes only; omit --env-profile with --local.');
+    }
+    if (flags.size) {
+      throw new UsageError('--size applies to cloud sandboxes only.');
+    }
+    await local.preflight(flags, { confirm, interactive });
+    return local.branch(parentRef, {
+      name: flags.name || null,
+      inheritWorkspace: scopes.workspace,
+      inheritEnv: scopes.env,
+      inheritAuth: scopes.auth,
+      parentTurnId: flags['parent-turn'] || null,
+    });
+  }
+  const targetId = checkId(parentRef);
+  const requestedSize = validateSize(flags.size);
+  const gitMode = String(flags['inherit-git'] ?? 'none').trim().toLowerCase();
+  if (!GIT_INHERIT_MODES.includes(gitMode)) {
+    throw new UsageError(`Invalid --inherit-git "${flags['inherit-git']}". Choose one of: ${GIT_INHERIT_MODES.join(', ')}.`);
+  }
+  const body = {
+    ...(flags.name ? { name: flags.name } : {}),
+    ...(requestedSize ? { size: requestedSize } : {}),
+    inherit_workspace: scopes.workspace,
+    inherit_env: scopes.env,
+    inherit_env_profile: scopes.secrets,
+    inherit_auth: scopes.auth,
+    inherit_git: gitMode,
+    ...(flags['env-profile'] ? { env_profile: flags['env-profile'] } : {}),
+    ...(flags['parent-turn'] ? { parent_turn_id: flags['parent-turn'] } : {}),
+    ...model,
+  };
+  say(`Creating child sandbox from ${targetId}...`);
+  let child;
+  try {
+    child = await call('POST', `/v1/sandboxes/${targetId}/branch`, { body: JSON.stringify(body), headers: JSON_HEADERS });
+  } catch (error) {
+    throw formatActionError(error);
+  }
+  say(`\nChild sandbox ${child.id} (${child.name || 'child'}) created from ${targetId}.`);
+  const details = [];
+  details.push(scopes.workspace ? 'workspace cloned' : 'empty workspace');
+  if (child.master_name) details.push(`master: ${child.master_name}${child.master_version ? ` v${child.master_version}` : ''}`);
+  else if (child.has_env) details.push('/opt/env cloned');
+  if (gitMode !== 'none') details.push(`git: ${gitMode}`);
+  if (child.env_profile_name) details.push(`env profile: ${child.env_profile_name}`);
+  details.push(scopes.auth ? 'Claude/Codex login copied (allowlisted files only)' : 'fresh /home/node');
+  say(`  ${details.join(' · ')}`);
+  if (child.parent_turn_id) say(`  parent turn: ${child.parent_turn_id}`);
+  if ('model_billing_mode' in child) say(`  ${describeModel(child)}`);
+  say(`  Connect: raytrace connect ${child.id}`);
+  return child;
+}
+
+/** `raytrace sandbox env-profile [id] [<profile-name-or-id> | --detach]` */
+export async function envProfile(id, profileRef, flags = {}) {
+  if (flags.local || (id && local.isLocal(id))) {
+    throw new Error('Env profiles require a hosted RayTrace account and apply to cloud sandboxes only; omit --local.');
+  }
+  // Allow `raytrace sandbox env-profile <profile-name>` when there is a single cloud sandbox? Keep explicit:
+  // If id is not an rtp-... id and no profileRef was given, treat id as sandbox id so pickId/checkId gives a clear error.
+  const targetId = await pickId(id);
+  if (flags.detach) {
+    await call('PUT', `/v1/sandboxes/${targetId}/env-profile`, { headers: JSON_HEADERS, body: JSON.stringify({ env_profile: null }) });
+    say(`Detached env profile from ${targetId}. New shells and commands will run without it.`);
+    return;
+  }
+  const wanted = profileRef ?? flags['env-profile'];
+  if (wanted) {
+    const res = await call('PUT', `/v1/sandboxes/${targetId}/env-profile`, {
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ env_profile: wanted }),
+    });
+    const prof = res.env_profile;
+    say(`Attached env profile "${prof?.name || wanted}" to ${targetId} (${prof?.key_count ?? 0} vars). New shells and commands will use it.`);
+    return;
+  }
+  const current = await call('GET', `/v1/sandboxes/${targetId}/env-profile`);
+  if (!current.env_profile) {
+    say(`No env profile attached to ${targetId}. Attach one: raytrace sandbox env-profile ${targetId} <profile-name>`);
+    return;
+  }
+  const prof = current.env_profile;
+  say(`Env profile on ${targetId}: ${prof.name} (${prof.id}) · keys: ${(prof.keys || []).join(', ') || '(empty)'}`);
+}
+
 export async function create(flags) {
+  if (flags.from && flags['from-master']) {
+    throw new UsageError('Pick one: --from <parent-id> or --from-master <master>.');
+  }
+  if (!flags.from && (flags.inherit !== undefined || flags['inherit-git'] !== undefined || flags['parent-turn'] !== undefined)) {
+    throw new UsageError('--inherit, --inherit-git, and --parent-turn require --from <parent-id>.');
+  }
+  if (flags.from) {
+    return createFromParent(flags.from, flags);
+  }
+  const masterRef = flags['from-master'] || null;
   if (flags.repo && !flags.connect) throw new Error('--repo names the GitHub repository to connect to: use it with --connect.');
   if (flags.connect && flags.local) throw new Error('GitHub repositories connect to cloud sandboxes only.');
-  const root = repoRoot();
-  if (!root) throw new Error('Run this from inside a Git repository.');
-  const name = flags.name || basename(root);
+  if (flags['env-profile'] && flags.local) throw new Error('Env profiles require a hosted RayTrace account and apply to cloud sandboxes only; omit --local.');
+  if (masterRef && flags.local) throw new Error('Master sandboxes require a hosted RayTrace account and apply to cloud sandboxes only; omit --local.');
+  const model = modelFields(flags);
+  if (flags.local && Object.keys(model).length) {
+    throw new UsageError('RayTrace models run in cloud sandboxes only: omit --model, --model-policy and --max-model-spend with --local.');
+  }
+  const root = flags.empty ? null : repoRoot();
+  if (!root && !masterRef) throw new Error('Run this from inside a Git repository (or pass --from-master <name> to start with an empty workspace).');
+  const name = flags.name || (root ? basename(root) : `${masterRef}-sandbox`);
   // Which GitHub repository to connect to, worked out before anything is uploaded.
   let connecting = null;
   if (flags.connect) {
-    const repo = flags.repo ? githubRepo(flags.repo) : localRepo(root).repo;
+    const repo = flags.repo ? githubRepo(flags.repo) : (root ? localRepo(root).repo : null);
     if (!repo) {
       throw new Error(flags.repo ? `Not a GitHub repository: ${flags.repo} (use owner/name)`
         : "This repository's origin is not on GitHub. Name the one to connect to: --repo owner/name");
     }
-    connecting = { repo, ...hereFor(repo) };
+    connecting = { repo, ...(root ? hereFor(repo) : {}) };
   }
   const requestedSize = flags.local ? null : validateSize(flags.size);
   // What the machine lacks is said before the project is read, and Lima fetched if agreed.
   const localName = flags.local ? local.sandboxName(flags, root) : null;
   if (flags.local) await local.preflight(flags, { confirm, interactive });
-  const { files, skipped, total } = listProject(root);
+  const project = root ? listProject(root) : null;
   // The same files, packed the same way, as a cloud sandbox gets: only the copy stays here.
-  if (flags.local) return local.create(localName, { root, files, skipped, total, archive: await pack(root, files) });
+  if (flags.local) return local.create(localName, { root, ...project, archive: await pack(root, project.files) });
 
   // A local sandbox never uses the beta grant.
   const { plan, beta } = await creditPlan();
@@ -304,13 +570,17 @@ export async function create(flags) {
     say(`This is your free beta sandbox${betaEnds(beta) ? `, until ${formatCreditDeadline(betaEnds(beta))}` : ''}.`);
   }
   const useCredit = plan === 'use';
-  say(`Packing ${files.length} files (${(total / 1048576).toFixed(1)} MiB) from ${root}`);
-  if (skipped.length) say(`Not uploaded (${skipped.length}): ${skipped.slice(0, 8).join(', ')}${skipped.length > 8 ? ', ...' : ''}`);
-  const archive = await packArchive(root, files);
-  say(`Creating the ${requestedSize || 'small'} sandbox (the first one on a host takes a little longer)...`);
+  let archive = null;
+  if (project) {
+    say(`Packing ${project.files.length} files (${(project.total / 1048576).toFixed(1)} MiB) from ${root}`);
+    if (project.skipped.length) say(`Not uploaded (${project.skipped.length}): ${project.skipped.slice(0, 8).join(', ')}${project.skipped.length > 8 ? ', ...' : ''}`);
+    archive = await packArchive(root, project.files);
+  }
+  say(`Creating the ${requestedSize || 'small'} sandbox${masterRef ? ` from master "${masterRef}"` : ''} (the first one on a host takes a little longer)...`);
+  const envProfileName = flags['env-profile'] || null;
   let box;
   try {
-    box = await upload(archive, name, useCredit, requestedSize);
+    box = await upload(archive, name, useCredit, requestedSize, envProfileName, masterRef, model);
   } catch (error) {
     if (!useCredit || !isCreditRefusal(error)) throw formatActionError(error);
     say(error.status === 410 ? 'Your free beta sandbox expired before it was created.'
@@ -319,13 +589,19 @@ export async function create(flags) {
       throw new Error('Not created as your free beta sandbox; no sandbox was created.');
     }
     try {
-      box = await upload(archive, name, false, requestedSize);
+      box = await upload(archive, name, false, requestedSize, envProfileName, masterRef, model);
     } catch (retryError) {
       throw formatActionError(retryError);
     }
   }
   const actualSize = box.size || requestedSize;
   say(`\nSandbox ${box.id}${actualSize ? ` (${actualSize})` : ''} is running.`);
+  if (box.master_name) {
+    say(`Master environment: ${box.master_name}${box.master_version ? ` v${box.master_version}` : ''} (/opt/env pre-loaded).`);
+  }
+  if (box.env_profile_name) {
+    say(`Env profile attached: ${box.env_profile_name} (injected at command/shell exec time; values scrubbed from traces).`);
+  }
   if (box.credit_applied) {
     say(`Your free beta sandbox${betaEnds(box) ? `, until ${formatCreditDeadline(betaEnds(box))}` : ''}. It shows as Beta in the dashboard.`);
   }
@@ -340,7 +616,8 @@ export async function create(flags) {
       notConnected = error;
     }
   }
-  say('The first time, Claude Code (or Codex) asks you to sign in inside the sandbox: use your own account.');
+  if (box.model_billing_mode === 'managed') say(describeModel(box));
+  else say('The first time, Claude Code (or Codex) asks you to sign in inside the sandbox: use your own account.');
   say(`Open it:  raytrace connect ${box.id}`);
   if (notConnected) {
     throw new Error(`${box.id} was created, but not connected to GitHub: ${notConnected.message}\n`
@@ -358,8 +635,12 @@ export async function list(flags = {}) {
     const age = Math.round((Date.now() - created) / 60000);
     const status = box.restoring ? 'restoring' : String(box.status);
     const size = box.size ? `  ${String(box.size).padEnd(6)}` : '';
+    const masterTag = box.master_name ? `  master:${box.master_name}${box.master_version ? `@v${box.master_version}` : ''}` : '';
+    const envTag = box.env_profile_name ? `  env:${box.env_profile_name}` : '';
+    const parentTag = box.parent_sandbox_id ? `  from:${box.parent_sandbox_name || box.parent_sandbox_id.slice(0, 12)}` : '';
+    const modelTag = box.model_billing_mode === 'managed' && box.default_model ? `  model:${box.default_model}` : '';
     const beta = box.beta ? `  Beta${betaEnds(box) ? ` (until ${formatCreditDeadline(betaEnds(box))})` : ''}` : '';
-    say(`${box.id}  ${status.padEnd(9)}${size}  ${box.name}${beta}  (${age < 120 ? `${age} min` : `${Math.round(age / 60)} h`} old)`);
+    say(`${box.id}  ${status.padEnd(9)}${size}  ${box.name}${parentTag}${modelTag}${masterTag}${envTag}${beta}  (${age < 120 ? `${age} min` : `${Math.round(age / 60)} h`} old)`);
   }
 }
 

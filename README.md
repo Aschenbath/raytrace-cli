@@ -1,3 +1,5 @@
+English | [中文](README.zh-CN.md)
+
 <p align="center">
   <a href="https://www.raytracer.si/">
     <img src="docs/images/logo-wordmark-white.svg" alt="RayTrace — Prompts, Tool calls, Sandbox evidence" width="560">
@@ -34,6 +36,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license" /></a>
   <a href="https://www.raytracer.si/"><img src="https://img.shields.io/badge/website-raytracer.si-111315?style=flat-square" alt="raytracer.si" /></a>
   <a href="https://discord.gg/k7VWV5Gac9"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://glama.ai/mcp/servers/Godcreatebugs/raytrace-cli"><img src="https://glama.ai/mcp/servers/Godcreatebugs/raytrace-cli/badges/score.svg" alt="Godcreatebugs/raytrace-cli MCP server" /></a>
 </p>
 
 ## Why sandboxing matters
@@ -53,9 +56,7 @@ isolated copy of the project, where it cannot see your machine. And the record
 of what happened is taken from outside that sandbox, so the agent cannot turn
 it off or edit it.
 
-<video src="docs/videos/why-sandboxing.mp4" controls width="800" title="Why we built RayTrace">
-  <a href="docs/videos/why-sandboxing.mp4">Why we built RayTrace (1 min 47 sec)</a>
-</video>
+**[▶ Watch: Why we built RayTrace (1 min 47 sec, MP4)](docs/videos/why-sandboxing.mp4)**
 
 *Why we built RayTrace — the gap between what an agent reports and what actually ran.*
 
@@ -108,9 +109,9 @@ raytrace open                               # run in another terminal to open th
 
 The npm package needs **Node.js 22.16 or newer** (`node --version`) on macOS or
 Linux. The PyPI package installs the same CLI with its own Node.js, so you
-don't need Node on the machine. Windows is experimental. Where this page says
-`npx -y @raytrace-cli/cli@latest`, use `uvx --from raytrace-cli raytrace`
-instead.
+don't need Node on the machine. Windows is experimental. Where the docs say
+`npx -y @raytrace-cli/cli@latest` (for example in [MCP setup](docs/mcp.md)),
+use `uvx --from raytrace-cli raytrace` instead.
 
 Or skip the commands and ask your editor's agent: [set up MCP](docs/mcp.md),
 then say "create a local sandbox and connect this repo".
@@ -245,7 +246,7 @@ OpenRouter key, is in [docs/dashboard.md](docs/dashboard.md).
 
 A cloud sandbox is the same isolated copy of your project, on RayTrace's
 servers, with sessions recorded for your organization at
-**[app.raytracer.si](https://app.raytracer.si)**. This is a preview.
+**[app.raytracer.si](https://app.raytracer.si)**.
 
 ```sh
 npm install -g @raytrace-cli/cli
@@ -266,13 +267,20 @@ The upload is the files Git would track (including new files it doesn't ignore),
 files, private keys and common credential files. Check for secrets inside other
 files before you upload.
 
+Team and workflow features in RayTrace Cloud:
+
+- **Master Sandboxes (`raytrace master`):** Org admins pre-install reusable toolchains into `/opt/env` (`raytrace master create <name>` → `raytrace master publish <name>`) and roll back versions anytime (`raytrace master rollback <name> <version>`). Team members spin up pre-loaded sandboxes in `<1s` via copy-on-write with `raytrace sandbox create --from-master <name>` (or `--empty` without a local Git repo).
+- **Encrypted Env Profiles (`raytrace env-profile`):** Org-scoped secrets encrypted at rest with AES-256-GCM, injected at exec time only (never persisted to images or `docker inspect`), and automatically scrubbed (`[REDACTED:env:<KEY>]`) from recorded traces and command output.
+- **Child Sandboxes (`raytrace sandbox create --from <parent-id>`):** Branch an isolated child sandbox from any parent (cloud or `--local`) via fast copy-on-write reflink, with explicit `--inherit <scopes>` (`workspace`, `env`, `secrets`, `auth`, or `none`) and attenuated `--inherit-git none|read|write` on cloud. Parent file guardrails and blocked commands carry over automatically.
+- **RayTrace models (`raytrace models`):** Run a cloud sandbox's agents on RayTrace's models instead of your own sign-in, billed per call to your credit with RayTrace's 10% fee included: `raytrace sandbox create --model claude-sonnet --max-model-spend 25`. Branch the same task onto another model with `raytrace sandbox create --from <id> --model qwen3-coder`, then compare cost and test results across the branch tree with `raytrace sandbox usage <id>`. `raytrace usage` shows compute and model spend together (inside a sandbox: its spend against its cap); `raytrace sandbox model <id> ...` changes the model or cap.
+
 To let the agent in it fetch and push your GitHub repository (to its own
 `raytrace/...` branches only, with no GitHub key in the sandbox), use
 `raytrace sandbox create --connect`; an org admin connects GitHub once first.
 See [Connect GitHub](docs/cloud.md#connect-github).
 
-Limits, beta invites, and what happens when you destroy a cloud sandbox are in
-[docs/cloud.md](docs/cloud.md).
+Limits, Master Sandboxes, Env Profiles, and what happens when you destroy a
+cloud sandbox are in [docs/cloud.md](docs/cloud.md).
 
 ---
 
@@ -289,12 +297,18 @@ trace, are in [skills/](skills/README.md).
 
 ## Contributing
 
-The project is MIT licensed and still early. Useful places to help right now:
+The project is MIT licensed. Useful places to help right now:
 
 - Windows is experimental (Lima isn't downloaded there yet)
 - Codex prompts don't appear on the Prompts page yet (commands and file/network
   evidence already do)
 - First-run setup of the local VM, and docs for new contributors
+
+🏆 **Internship challenge:** merged contributions earn points on our
+[leaderboard](https://github.com/RayTrace-Inc/RayTrace/discussions/185), and the top 3
+get the chance to join the team as remote, paid interns. See the
+[wanted features](https://github.com/RayTrace-Inc/RayTrace/issues?q=is%3Aissue+is%3Aopen+label%3Awanted)
+and the [rules](https://github.com/RayTrace-Inc/RayTrace/discussions/186).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up a checkout, run the
 tests, and open a pull request. [Issues](https://github.com/Godcreatebugs/raytrace-cli/issues)
@@ -346,12 +360,34 @@ You can pick different models in `~/.raytrace/config.env`:
 proposals), `RAYTACE_SUMMARY_MODEL` (summaries), or `RAYTACE_TYPESAFE_MODEL`
 (Jev). Then `raytrace stop && raytrace start`.
 
+### Local step summaries (Ollama / LM Studio / llama.cpp / vLLM)
+
+You can generate Tool calls step summaries locally without an OpenRouter key
+(and without changing your agent's native Claude Code / Codex provider routing)
+using any local OpenAI-compatible `/chat/completions` server:
+
+```sh
+raytrace key local --url http://127.0.0.1:11434/v1 --model qwen2.5:7b
+```
+
+Optional `--api-key <key>` is supported if your local server checks a bearer
+token; `raytrace key local --remove` clears it. If the local server is stopped
+or unreachable when you open Tool calls, RayTrace skips summaries and continues
+recording without failing traces.
+
+Recommended local models and expected laptop speeds (Apple Silicon / modern
+laptops):
+- **`qwen2.5:3b`** or **`llama3.2:3b`**: ~40–80 tokens/sec (~150–300 ms per step summary)
+- **`qwen2.5:7b`**: ~20–45 tokens/sec (~300–600 ms per step summary)
+
+For zero-model deterministic fallback summaries, set
+`RAYTACE_SUMMARY_RULES_ONLY=1` in `~/.raytrace/config.env`.
+
 Other known limits:
 
 - **Windows** is experimental; RayTrace doesn't download Lima there.
 - In local sandboxes, **Codex** prompts don't reach the Prompts page yet.
   Commands, file changes and network connections are already recorded.
-- **Cloud sandboxes** are a preview.
 
 ## Privacy
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import gzip
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -68,6 +69,10 @@ class CommandResult:
 
 def build_tar_gz(files: Mapping[str, str | bytes]) -> bytes:
     """Packs `{relative_path: content}` into a normalized `.tar.gz` archive."""
+    return _build_tar_gz(files)
+
+
+def _build_tar_gz(files: Mapping[str, str | bytes], modes: Mapping[str, int] | None = None) -> bytes:
     if not files:
         raise ValueError('Archive must contain at least one file')
     buf = io.BytesIO()
@@ -80,7 +85,7 @@ def build_tar_gz(files: Mapping[str, str | bytes]) -> bytes:
                 data = content.encode('utf-8') if isinstance(content, str) else bytes(content)
                 info = tarfile.TarInfo(rel)
                 info.size = len(data)
-                info.mode = 0o644
+                info.mode = modes.get(raw_path, 0o644) if modes is not None else 0o644
                 info.uid = 1000
                 info.gid = 1000
                 tar.addfile(info, io.BytesIO(data))
@@ -200,14 +205,60 @@ def archive_from_repo(repo: str, *, ref: str | None = None) -> bytes:
 def archive_from_directory(directory: str | os.PathLike[str]) -> bytes:
     root = Path(directory).resolve()
     files: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
     for path in sorted(root.rglob('*')):
         rel = path.relative_to(root)
         if (any(part in DEFAULT_EXCLUDED for part in rel.parts) or path.is_symlink() or not path.is_file()
                 or is_secret_file(path.name)):
             continue
-        if path.stat().st_size <= 25 * 1024 * 1024:
-            files[rel.as_posix()] = path.read_bytes()
-    return build_tar_gz(files)
+        file_stat = path.stat()
+        if file_stat.st_size > 25 * 1024 * 1024:
+            raise ValueError(f'Project file {rel.as_posix()} exceeds the 25 MiB size limit')
+        files[rel.as_posix()] = path.read_bytes()
+        modes[rel.as_posix()] = file_stat.st_mode & 0o777
+    return _build_tar_gz(files, modes)
+
+
+class _Unset:
+    def __repr__(self) -> str:
+        return 'UNSET'
+
+
+UNSET: Any = _Unset()
+"""Leave a field as it is (or as the parent's, on a branch). None means something there:
+no cap for max_model_spend_usd, your own sign-in for model."""
+
+MODEL_POLICIES = ('pinned', 'catalog')
+# The ids the control plane passes to sandbox hosts (worker/cloud_host/host.py MANAGED_MODEL_RE).
+MODEL_ID = r'[A-Za-z0-9._:/-]{1,100}'
+
+
+def _model_fields(model: Any = UNSET, model_policy: str | None = None,
+                  max_model_spend_usd: Any = UNSET, *, allow_none: bool) -> dict[str, Any]:
+    """The /v1 model fields of a create, branch or PATCH .../model request.
+    model: a catalog id (GET /v1/models), or None (allow_none: back to your own sign-in).
+    max_model_spend_usd: dollars above 0, or None for no cap."""
+    out: dict[str, Any] = {}
+    if model is not UNSET:
+        if model is None and not allow_none:
+            raise ValueError('model=None only applies to a branch or set_model; leave it out for your own sign-in')
+        if model is not None and (not isinstance(model, str) or not re.fullmatch(MODEL_ID, model)):
+            raise ValueError(f'Invalid model {model!r}: use an id from client.models.list()')
+        out['model'] = model
+    if model_policy is not None:
+        if model_policy not in MODEL_POLICIES:
+            raise ValueError(f'model_policy must be one of {", ".join(MODEL_POLICIES)}')
+        out['model_policy'] = model_policy
+    if max_model_spend_usd is not UNSET:
+        if max_model_spend_usd is not None and (isinstance(max_model_spend_usd, bool)
+                                                or not isinstance(max_model_spend_usd, (int, float))
+                                                or not math.isfinite(max_model_spend_usd)
+                                                or max_model_spend_usd <= 0):
+            raise ValueError('max_model_spend_usd must be a dollar amount above 0, or None for no cap')
+        out['max_model_spend_usd'] = max_model_spend_usd
+    if out.get('model', UNSET) is None and len(out) > 1:
+        raise ValueError('model=None runs on your own sign-in: drop model_policy and max_model_spend_usd')
+    return out
 
 
 class _Transport:
@@ -306,7 +357,7 @@ class Sandbox:
             'POST', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/commands',
             body={'command': command, 'timeout_seconds': timeout_seconds, 'request_id': req_id},
         )
-        while job.get('state') not in TERMINAL_STATES:
+        while job.get('state') not in TERMINAL_STATES or job.get('recovery_pending'):
             time.sleep(poll_interval)
             _, job = self._t.request(
                 'GET',
@@ -353,11 +404,11 @@ class Sandbox:
                 _, items = self._t.request('GET', '/v1/sandboxes')
                 current = next((x for x in (items or []) if x.get('id') == self.id), None)
                 if not current:
-                    break
+                    raise RayTraceError(f'Sandbox {self.id} disappeared while restoring', status=404)
                 self.info = current
                 if current.get('restore_error'):
                     raise RayTraceError(f"Archive restore failed: {current['restore_error']}", status=500, body=current)
-                if current.get('status') in ('running', 'archived'):
+                if not current.get('restoring') and current.get('status') in ('running', 'archived'):
                     break
         return self.info
 
@@ -372,11 +423,98 @@ class Sandbox:
                                   body={'minutes': minutes})
         return data
 
+    def get_env_profile(self) -> dict[str, Any] | None:
+        _, data = self._t.request('GET', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/env-profile')
+        return (data or {}).get('env_profile')
+
+    def set_env_profile(self, env_profile: str | None) -> dict[str, Any] | None:
+        _, data = self._t.request('PUT', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/env-profile',
+                                  body={'env_profile': env_profile})
+        prof = (data or {}).get('env_profile')
+        self.info['env_profile_id'] = prof.get('id') if isinstance(prof, dict) else None
+        self.info['env_profile_name'] = prof.get('name') if isinstance(prof, dict) else None
+        return prof
+
     def destroy(self, *, keep_traces: bool = False) -> dict[str, Any]:
         qs = '?keep_traces=1' if keep_traces else ''
         _, data = self._t.request('DELETE', f'/v1/sandboxes/{urllib.parse.quote(self.id)}{qs}')
         self.info['status'] = 'deleted'
         return data
+
+    def branch(self, *, name: str | None = None, size: str | None = None,
+               inherit_workspace: bool = True, inherit_env: bool | None = None,
+               inherit_git: str = 'none', inherit_env_profile: bool = False,
+               inherit_auth: bool | None = None, env_profile: str | None = None,
+               parent_turn_id: str | None = None, model: Any = UNSET, model_policy: str | None = None,
+               max_model_spend_usd: Any = UNSET) -> Sandbox:
+        """A child of this sandbox. It keeps this sandbox's model and policy unless
+        `model` names another (None: your own sign-in), with a fresh cap of its own."""
+        return _SandboxesResource(self._t).branch(
+            self.id, name=name, size=size, inherit_workspace=inherit_workspace, inherit_env=inherit_env,
+            inherit_git=inherit_git, inherit_env_profile=inherit_env_profile, inherit_auth=inherit_auth,
+            env_profile=env_profile, parent_turn_id=parent_turn_id, model=model, model_policy=model_policy,
+            max_model_spend_usd=max_model_spend_usd)
+
+    def get_model(self) -> dict[str, Any]:
+        """The models this sandbox runs on: model_billing_mode, default_model, model_policy,
+        max_model_spend_usd, model_spent_usd, model_blocked_reason."""
+        _, data = self._t.request('GET', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/model')
+        self.info.update({k: v for k, v in (data or {}).items() if k != 'id'})
+        return data
+
+    def set_model(self, model: Any = UNSET, *, model_policy: str | None = None,
+                  max_model_spend_usd: Any = UNSET) -> dict[str, Any]:
+        """Change the sandbox's models: a catalog id, or None for your own sign-in; its
+        policy; its cap (None: no cap). The response's `note` says when it applies."""
+        body = _model_fields(model, model_policy, max_model_spend_usd, allow_none=True)
+        if not body:
+            raise ValueError('Nothing to change: pass model, model_policy or max_model_spend_usd')
+        _, data = self._t.request('PATCH', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/model', body=body)
+        self.info.update({k: v for k, v in (data or {}).items() if k not in ('id', 'note')})
+        return data
+
+    def rotate_model_token(self) -> dict[str, Any]:
+        """A new model token for the sandbox; the old one is refused at once."""
+        _, data = self._t.request('POST', f'/v1/sandboxes/{urllib.parse.quote(self.id)}/model-token/rotate')
+        return data
+
+    def usage(self, *, request_ids: list[str] | None = None) -> dict[str, Any]:
+        """Compute and model spend, spend by model, cap use, and the branch tree with each
+        branch's model, spend and latest test result. With request_ids: just those model
+        calls (a trace exchange's source.request_id), keyed by request id."""
+        path = f'/v1/sandboxes/{urllib.parse.quote(self.id)}/usage'
+        if request_ids:
+            path += '?request_ids=' + urllib.parse.quote(','.join(request_ids), safe=',')
+        _, data = self._t.request('GET', path)
+        return data
+
+
+def _build_multipart_sandbox_body(metadata: dict[str, Any], archive: bytes) -> tuple[str, bytes]:
+    boundary = f'----RayTracePyBoundary{uuid.uuid4().hex[:24]}'
+    parts = [
+        (f'--{boundary}\r\n'
+         'Content-Disposition: form-data; name="metadata"; filename="metadata.json"\r\n'
+         'Content-Type: application/json\r\n\r\n').encode('utf-8'),
+        json.dumps(metadata).encode('utf-8'),
+        (f'\r\n--{boundary}\r\n'
+         'Content-Disposition: form-data; name="archive"; filename="project.tar.gz"\r\n'
+         'Content-Type: application/gzip\r\n\r\n').encode('utf-8'),
+        archive,
+        f'\r\n--{boundary}--\r\n'.encode('utf-8'),
+    ]
+    return f'multipart/form-data; boundary={boundary}', b''.join(parts)
+
+
+def _master_setup_sandbox(transport: _Transport, master: Mapping[str, Any]) -> Sandbox:
+    return Sandbox(transport, {
+        'id': master['setup_sandbox_id'],
+        'name': f"Master setup: {master.get('name') or master.get('id')}",
+        'status': 'running',
+        'size': 'small',
+        'created': master.get('created'),
+        'master_id': master.get('id'),
+        'master_name': master.get('name'),
+    })
 
 
 class _SandboxesResource:
@@ -391,13 +529,28 @@ class _SandboxesResource:
         for sb in self.list():
             if sb.id == sandbox_id:
                 return sb
+        # Master setup sandboxes are hidden from GET /v1/sandboxes; org admins
+        # can still resolve them via GET /v1/masters.
+        try:
+            _, data = self._t.request('GET', '/v1/masters')
+            for master in (data or {}).get('masters') or []:
+                if master.get('setup_sandbox_id') == sandbox_id:
+                    return _master_setup_sandbox(self._t, master)
+        except RayTraceError as err:
+            if err.status not in (403, 404):
+                raise
         raise RayTraceError(f'Sandbox not found: {sandbox_id}', status=404)
 
     def create(self, *, name: str | None = None, size: str = 'small', archive: bytes | None = None,
                files: Mapping[str, str | bytes] | None = None, directory: str | os.PathLike[str] | None = None,
                repo: str | None = None, ref: str | None = None, connect: bool = False,
-               idempotency_key: str | None = None) -> Sandbox:
-        """With connect=True and `repo` a GitHub repository: after the upload,
+               master: str | None = None, env_profile: str | None = None,
+               idempotency_key: str | None = None, model: str | None = None,
+               model_policy: str | None = None, max_model_spend_usd: Any = UNSET) -> Sandbox:
+        """model: run its agents on RayTrace's models (an id from client.models.list()),
+        billed to your credit, instead of your own sign-in; model_policy pinned or
+        catalog; max_model_spend_usd its cap (default $25 on the server; None: no cap).
+        With connect=True and `repo` a GitHub repository: after the upload,
         attach it and make /workspace a clone of it on the branch the agent may
         push to (see Sandbox.connect_repo). With `directory` or `files`, those
         are what is uploaded and `repo` is only what it is connected to."""
@@ -414,31 +567,90 @@ class _SandboxesResource:
                 payload = archive_from_directory(directory)
             elif repo is not None:
                 payload = archive_from_repo(repo, ref=ref)
-            else:
-                raise ValueError('Provide one of archive, files, directory, or repo')
-        derived = name or (repo_name(repo) if repo else 'sandbox')
+            elif not master:
+                raise ValueError('Provide one of archive, files, directory, repo, or master')
+        if model is None and (model_policy is not None or max_model_spend_usd is not UNSET):
+            raise ValueError('model_policy and max_model_spend_usd need model')
+        models = _model_fields(model if model is not None else UNSET, model_policy, max_model_spend_usd, allow_none=False)
+        derived = name or (repo_name(repo) if repo else (f'{master}-sandbox' if master else 'sandbox'))
         clean_name = re.sub(r'[^A-Za-z0-9._ -]', '-', derived)[:100] or 'sandbox'
-        headers = {
-            'Content-Type': 'application/gzip',
-            'X-RayTrace-Name': clean_name,
-            'X-RayTrace-Size': size,
-        }
+        if payload is None:
+            headers: dict[str, str] = {}
+            body: Any = {'name': clean_name, 'size': size, **models}
+            if master:
+                body['master'] = master
+            if env_profile:
+                body['env_profile'] = env_profile
+        elif env_profile or master:
+            meta: dict[str, Any] = {'name': clean_name, 'size': size, **models}
+            if master:
+                meta['master'] = master
+            if env_profile:
+                meta['env_profile'] = env_profile
+            ctype, body = _build_multipart_sandbox_body(meta, payload)
+            headers = {'Content-Type': ctype}
+        else:
+            headers = {
+                'Content-Type': 'application/gzip',
+                'X-RayTrace-Name': clean_name,
+                'X-RayTrace-Size': size,
+            }
+            if 'model' in models:
+                headers['X-RayTrace-Model'] = models['model']
+            if 'model_policy' in models:
+                headers['X-RayTrace-Model-Policy'] = models['model_policy']
+            if 'max_model_spend_usd' in models:
+                cap = models['max_model_spend_usd']
+                headers['X-RayTrace-Max-Model-Spend'] = 'none' if cap is None else str(cap)
+            body = payload
         if idempotency_key:
             headers['Idempotency-Key'] = idempotency_key
-        _, data = self._t.request('POST', '/v1/sandboxes', headers=headers, body=payload)
+        _, data = self._t.request('POST', '/v1/sandboxes', headers=headers, body=body)
         sandbox = Sandbox(self._t, data)
         if connect:
             try:
                 sandbox.git = sandbox.connect_repo(repo, ref=ref)
-            except (RayTraceError, ValueError) as error:
+            except (RayTraceError, ValueError, OSError) as error:
                 # The sandbox exists either way: say so, and hand it over to retry or destroy.
                 status = error.status if isinstance(error, RayTraceError) else 0
                 failed = RayTraceError(f'Sandbox {sandbox.id} was created, but '
                                        + re.sub(r'^Could not', 'could not', str(error)), status=status,
+                                       code=getattr(error, 'code', None),
+                                       topup_url=getattr(error, 'topup_url', None),
                                        body=getattr(error, 'body', None))
                 failed.sandbox = sandbox
                 raise failed from error
         return sandbox
+
+    def branch(self, parent_id: str, *, name: str | None = None, size: str | None = None,
+               inherit_workspace: bool = True, inherit_env: bool | None = None,
+               inherit_git: str = 'none', inherit_env_profile: bool = False,
+               inherit_auth: bool | None = None, env_profile: str | None = None,
+               parent_turn_id: str | None = None, model: Any = UNSET, model_policy: str | None = None,
+               max_model_spend_usd: Any = UNSET) -> Sandbox:
+        """A child of `parent_id`. It keeps the parent's model and policy unless `model`
+        names another (None: your own sign-in), with a fresh cap of its own."""
+        models = _model_fields(model, model_policy, max_model_spend_usd, allow_none=True)
+        body: dict[str, Any] = {
+            'inherit_workspace': inherit_workspace,
+            'inherit_git': inherit_git,
+            'inherit_env_profile': inherit_env_profile,
+        }
+        if inherit_env is not None:
+            body['inherit_env'] = bool(inherit_env)
+        if inherit_auth is not None:
+            body['inherit_auth'] = bool(inherit_auth)
+        if name:
+            body['name'] = name
+        if size:
+            body['size'] = size
+        if env_profile:
+            body['env_profile'] = env_profile
+        if parent_turn_id:
+            body['parent_turn_id'] = parent_turn_id
+        body.update(models)
+        _, data = self._t.request('POST', f'/v1/sandboxes/{urllib.parse.quote(parent_id)}/branch', body=body)
+        return Sandbox(self._t, data)
 
 
 class _UsageResource:
@@ -448,6 +660,28 @@ class _UsageResource:
     def get(self, *, days: int = 30) -> dict[str, Any]:
         _, data = self._t.request('GET', f'/v1/usage?days={int(days)}')
         return data
+
+    def summary(self, *, days: int = 30, scope: str | None = None) -> dict[str, Any]:
+        """Compute and model spend from the one balance: total_usd, compute, models,
+        daily, by_sandbox, paid_vs_matched (and the wallet for an org admin). scope 'me'
+        limits an admin to their own sandboxes."""
+        if not 1 <= int(days) <= 90:
+            raise ValueError('days must be from 1 to 90')
+        if scope not in (None, 'team', 'me'):
+            raise ValueError("scope must be 'team' or 'me'")
+        _, data = self._t.request('GET', f'/v1/usage?days={int(days)}' + (f'&scope={scope}' if scope else ''))
+        return data
+
+
+class _ModelsResource:
+    def __init__(self, transport: _Transport):
+        self._t = transport
+
+    def list(self) -> list[dict[str, Any]]:
+        """RayTrace's enabled models at billed prices (10% fee included): id, tier,
+        small_model, context_window, verified_agents, protocols, price_*_per_1m_usd."""
+        _, data = self._t.request('GET', '/v1/models')
+        return list((data or {}).get('models') or [])
 
 
 class _ApiKeysResource:
@@ -467,6 +701,120 @@ class _ApiKeysResource:
         return data
 
 
+class _EnvProfilesResource:
+    def __init__(self, transport: _Transport):
+        self._t = transport
+
+    def list(self) -> list[dict[str, Any]]:
+        _, data = self._t.request('GET', '/v1/env-profiles')
+        return (data or {}).get('profiles', [])
+
+    def get(self, profile_id: str) -> dict[str, Any]:
+        _, data = self._t.request('GET', f'/v1/env-profiles/{urllib.parse.quote(profile_id)}')
+        return data
+
+    def create(self, name: str, *, variables: Mapping[str, str] | None = None,
+               description: str = '', member_usable: bool = True) -> dict[str, Any]:
+        _, data = self._t.request('POST', '/v1/env-profiles', body={
+            'name': name,
+            'description': description,
+            'member_usable': member_usable,
+            'variables': dict(variables or {}),
+        })
+        return data
+
+    def update(self, profile_id: str, *, name: str | None = None, description: str | None = None,
+               member_usable: bool | None = None, variables: Mapping[str, str] | None = None,
+               set_vars: Mapping[str, str] | None = None, unset: list[str] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if name is not None:
+            body['name'] = name
+        if description is not None:
+            body['description'] = description
+        if member_usable is not None:
+            body['member_usable'] = member_usable
+        if variables is not None:
+            body['variables'] = dict(variables)
+        if set_vars is not None:
+            body['set'] = dict(set_vars)
+        if unset is not None:
+            body['unset'] = list(unset)
+        _, data = self._t.request('PUT', f'/v1/env-profiles/{urllib.parse.quote(profile_id)}', body=body)
+        return data
+
+    def delete(self, profile_id: str) -> dict[str, Any]:
+        _, data = self._t.request('DELETE', f'/v1/env-profiles/{urllib.parse.quote(profile_id)}')
+        return data
+
+
+class _MastersResource:
+    def __init__(self, transport: _Transport):
+        self._t = transport
+
+    def list(self) -> list[dict[str, Any]]:
+        _, data = self._t.request('GET', '/v1/masters')
+        return (data or {}).get('masters', [])
+
+    def get(self, master_id: str) -> dict[str, Any]:
+        _, data = self._t.request('GET', f'/v1/masters/{urllib.parse.quote(master_id)}')
+        return data
+
+    def setup_sandbox(self, master_id: str) -> Sandbox:
+        """Returns a Sandbox handle for this master's setup sandbox (org admins only)."""
+        master = self.get(master_id)
+        if not isinstance(master, dict) or not master.get('setup_sandbox_id'):
+            label = (master or {}).get('name') or master_id if isinstance(master, dict) else master_id
+            raise RayTraceError(f'Master sandbox "{label}" has no accessible setup sandbox', status=404)
+        return _master_setup_sandbox(self._t, master)
+
+    def create(self, name: str, *, description: str = '', size: str = 'small',
+               default_env_profile: str | None = None, setup_script: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {'name': name, 'description': description, 'size': size}
+        if default_env_profile is not None:
+            body['default_env_profile'] = default_env_profile
+        if setup_script is not None:
+            body['setup_script'] = setup_script
+        _, data = self._t.request('POST', '/v1/masters', body=body)
+        return data
+
+    def update(self, master_id: str, *, description: str | None = None,
+               default_env_profile: str | None = None, setup_script: str | None = None,
+               active_version: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if description is not None:
+            body['description'] = description
+        if default_env_profile is not None:
+            body['default_env_profile'] = default_env_profile
+        if setup_script is not None:
+            body['setup_script'] = setup_script
+        if active_version is not None:
+            body['active_version'] = int(active_version)
+        _, data = self._t.request('PUT', f'/v1/masters/{urllib.parse.quote(master_id)}', body=body)
+        return data
+
+    def publish(self, master_id: str, *, wait: bool = True, poll_interval: float = 1.0) -> dict[str, Any]:
+        _, started = self._t.request('POST', f'/v1/masters/{urllib.parse.quote(master_id)}/publish', body={})
+        if not wait:
+            return started
+        current = started
+        while current.get('status') in ('queued', 'publishing'):
+            time.sleep(poll_interval)
+            _, current = self._t.request(
+                'GET', f'/v1/masters/{urllib.parse.quote(master_id)}/versions/{int(started["version"])}'
+            )
+        if current.get('status') == 'failed':
+            raise RayTraceError(current.get('error') or 'Master publish failed', status=500, body=current)
+        return current
+
+    def get_version(self, master_id: str, version: int) -> dict[str, Any]:
+        _, data = self._t.request('GET', f'/v1/masters/{urllib.parse.quote(master_id)}/versions/{int(version)}')
+        return data
+
+    def delete(self, master_id: str) -> dict[str, Any]:
+        _, data = self._t.request('DELETE', f'/v1/masters/{urllib.parse.quote(master_id)}')
+        return data
+
+
 class RayTrace:
     def __init__(self, api_key: str | None = None, base_url: str | None = None,
                  transport: Callable[..., tuple[int, Any]] | None = None):
@@ -477,4 +825,7 @@ class RayTrace:
         self._t = _Transport(key, url, transport=transport)
         self.sandboxes = _SandboxesResource(self._t)
         self.usage = _UsageResource(self._t)
+        self.models = _ModelsResource(self._t)
         self.api_keys = _ApiKeysResource(self._t)
+        self.env_profiles = _EnvProfilesResource(self._t)
+        self.masters = _MastersResource(self._t)

@@ -74,6 +74,26 @@ An agent in the sandbox pushes only to branches under `raytrace/<8 characters
 of the sandbox id>/`; anything else, including `main`, is refused, and no branch
 can be deleted. Every clone, fetch and push is recorded with the sandbox's evidence.
 
+## RayTrace models
+
+A sandbox's agents run on your own Claude / Codex sign-in unless you give it one of
+RayTrace's models: then no sign-in is needed and calls are billed to your credit
+(RayTrace's 10% fee included), up to the sandbox's cap.
+
+```ts
+await rt.models.list();                                  // ids, tiers, billed prices, protocols
+const sb = await rt.sandboxes.create({ dir: '.', model: 'claude-sonnet', maxModelSpendUsd: 25 });
+const child = await sb.branch({ model: 'qwen3-coder' }); // compare models side by side (model: null = own sign-in)
+await sb.getModel();                                     // model, policy, cap, spent, why calls are refused
+await sb.setModel({ maxModelSpendUsd: 50 });             // or { model: 'qwen3-coder' }, { model: null }
+await sb.usage();                                        // compute + model spend, by model, branch tree with test results
+await rt.usage.summary({ days: 30 });                    // compute and model spend from the one balance
+```
+
+`maxModelSpendUsd: null` means no cap; leaving it out keeps the default ($25 on a new
+sandbox or branch). `modelPolicy` is `pinned` (the default: background calls go to the
+model's small model) or `catalog` (each request is billed as the model it names).
+
 ## Usage and keys
 
 ```js
@@ -93,4 +113,4 @@ Running sandboxes are paid from prepaid credits in 15-minute blocks, and stop by
 | `recording_plan_required` | Cloud sandboxes need an Individual or Team plan |
 | `no_capacity` | No room right now; retry shortly |
 
-The full HTTP contract is in [`docs/v1-contract.md`](https://github.com/Godcreatebugs/raytrace-cli/blob/main/docs/v1-contract.md).
+The full HTTP contract is in [`docs/v1-contract.md`](https://github.com/RayTrace-Inc/RayTrace/blob/main/docs/v1-contract.md).

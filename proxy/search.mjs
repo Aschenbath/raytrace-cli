@@ -140,11 +140,11 @@ function splitPipe(input) {
 
 function tokenize(input) {
   const tokens = [];
-  const pattern = /(-)?"([^"]*)"|(-)?(\S+)/g;
+  const pattern = /(-)?(?:([a-z_]+):)?"([^"]*)"|(-)?(\S+)/gi;
   let match;
   while ((match = pattern.exec(input)) !== null) {
-    if (match[2] !== undefined) tokens.push({ value: match[2], phrase: true, negated: Boolean(match[1]) });
-    else tokens.push({ value: match[4], phrase: false, negated: Boolean(match[3]) });
+    if (match[3] !== undefined) tokens.push({ value: match[2] ? `${match[2]}:${match[3]}` : match[3], phrase: !match[2], quoted: true, negated: Boolean(match[1]) });
+    else tokens.push({ value: match[5], phrase: false, quoted: false, negated: Boolean(match[4]) });
   }
   return tokens;
 }
@@ -157,7 +157,12 @@ function parsePipe(text, errors) {
   m = trimmed.match(/^timechart\s+count(?:\s+by\s+([a-z_]+))?(?:\s+span=(\d+)([mhd]))?$/i);
   if (m) {
     const unit = { m: 60_000, h: 3_600_000, d: 86_400_000 }[(m[3] ?? 'd').toLowerCase()];
-    return { type: 'timechart', by: m[1]?.toLowerCase() ?? null, spanMs: unit * Number(m[2] ?? 1) };
+    const spanMs = unit * Number(m[2] ?? 1);
+    if (!Number.isSafeInteger(spanMs) || spanMs <= 0) {
+      errors.push('Timechart span is out of range. Use a positive number of minutes, hours, or days.');
+      return null;
+    }
+    return { type: 'timechart', by: m[1]?.toLowerCase() ?? null, spanMs };
   }
   errors.push(`Unsupported pipe: | ${trimmed.slice(0, 60)}`);
   return null;
@@ -179,8 +184,9 @@ export function parseSearchQuery(input = '') {
         errors.push(`Unknown field: ${fieldMatch[1]}`);
       }
     }
-    const prefix = !token.phrase && token.value.endsWith('*') && token.value.length > 1;
-    text.push({ value: prefix ? token.value.slice(0, -1) : token.value, phrase: token.phrase, prefix, negated: token.negated });
+    const phrase = token.phrase || token.quoted;
+    const prefix = !phrase && token.value.endsWith('*') && token.value.length > 1;
+    text.push({ value: prefix ? token.value.slice(0, -1) : token.value, phrase, prefix, negated: token.negated });
   }
   return { text, filters, pipe: parsePipe(pipeText, errors), errors };
 }
@@ -205,13 +211,16 @@ function dateBound(value, upper) {
 function buildWhere(parsed, { fromMs = null, toMs = null, exclude = null } = {}) {
   const clauses = [];
   const params = [];
-  let from = fromMs;
-  let to = toMs;
   for (const filter of parsed.filters) {
     if (filter.field === exclude) continue;
+    const clauseIndex = clauses.length;
     const not = filter.negated ? 'NOT ' : '';
-    if (filter.field === 'after') { const b = dateBound(filter.value, false); if (b != null) from = from == null ? b : Math.max(from, b); continue; }
-    if (filter.field === 'before') { const b = dateBound(filter.value, true); if (b != null) to = to == null ? b : Math.min(to, b); continue; }
+    if (filter.field === 'after' || filter.field === 'before') {
+      const upper = filter.field === 'before';
+      const bound = dateBound(filter.value, upper);
+      if (bound != null) { clauses.push(`${not}(ts_ms ${upper ? '<=' : '>='} ?)`); params.push(bound); }
+      continue;
+    }
     if (EQUALITY[filter.field]) {
       const column = EQUALITY[filter.field];
       if (filter.value.endsWith('*')) { clauses.push(`${not}(${column} LIKE ? ESCAPE '\\')`); params.push(`${likeEscape(filter.value.slice(0, -1))}%`); }
@@ -226,9 +235,13 @@ function buildWhere(parsed, { fromMs = null, toMs = null, exclude = null } = {})
     } else if (filter.field === 'session') {
       clauses.push(`${not}(session_id = ? OR session_external = ?)`); params.push(filter.value, filter.value);
     }
+    // A missing field does not match, so its negation must include the event.
+    if (filter.negated && clauses.length > clauseIndex) {
+      clauses[clauseIndex] = `COALESCE(${clauses[clauseIndex]}, 1)`;
+    }
   }
-  if (from != null) { clauses.push('ts_ms >= ?'); params.push(from); }
-  if (to != null) { clauses.push('ts_ms <= ?'); params.push(to); }
+  if (fromMs != null) { clauses.push('ts_ms >= ?'); params.push(fromMs); }
+  if (toMs != null) { clauses.push('ts_ms <= ?'); params.push(toMs); }
   return { where: clauses.length ? clauses.join(' AND ') : '1=1', params };
 }
 
@@ -273,9 +286,9 @@ const GROUP_EXPR = {
 function runStats(db, parsed, range) {
   const { pipe } = parsed;
   const { from, where, params } = scopedWhere(parsed, range);
+  const expr = pipe.by && Object.hasOwn(GROUP_EXPR, pipe.by) ? GROUP_EXPR[pipe.by] : null;
+  if (pipe.by && !expr) return { mode: pipe.type, rows: [], error: `Cannot group by ${pipe.by}` };
   if (pipe.type === 'stats') {
-    const expr = pipe.by ? GROUP_EXPR[pipe.by] : null;
-    if (pipe.by && !expr) return { mode: 'stats', rows: [], error: `Cannot group by ${pipe.by}` };
     const agg = pipe.agg === 'avg_duration' ? 'ROUND(AVG(se.duration_ms))' : 'COUNT(*)';
     const sql = expr
       ? `SELECT ${expr} AS k, ${agg} AS v, COUNT(*) AS n ${from} WHERE ${where} GROUP BY k ORDER BY ${pipe.agg === 'avg_duration' ? 'v DESC' : 'n DESC'} LIMIT 50`
@@ -283,22 +296,28 @@ function runStats(db, parsed, range) {
     return { mode: 'stats', agg: pipe.agg, by: pipe.by, rows: db.prepare(sql).all(...params).map((r) => ({ key: r.k ?? (pipe.by ? '(none)' : '(all)'), value: r.v ?? 0, count: r.n })) };
   }
   // timechart
-  const expr = pipe.by ? GROUP_EXPR[pipe.by] : null;
-  if (pipe.by && !expr) return { mode: 'timechart', rows: [], error: `Cannot group by ${pipe.by}` };
   const bucket = `(se.ts_ms / ${pipe.spanMs}) * ${pipe.spanMs}`;
   const rows = db.prepare(`SELECT ${bucket} AS t, ${expr ? `${expr} AS k,` : 'NULL AS k,'} COUNT(*) AS n ${from} WHERE ${where} GROUP BY t${expr ? ', k' : ''} ORDER BY t`).all(...params);
   const noneLabel = pipe.by ? '(none)' : '(all)';
   const seriesTotals = new Map();
-  for (const row of rows) seriesTotals.set(row.k ?? noneLabel, (seriesTotals.get(row.k ?? noneLabel) ?? 0) + row.n);
-  const series = [...seriesTotals.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([key]) => key);
+  for (const row of rows) seriesTotals.set(row.k, (seriesTotals.get(row.k) ?? 0) + row.n);
+  const groups = [...seriesTotals.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([key]) => key);
+  const series = groups.map((key) => key ?? noneLabel);
+  // Data keys are separate from labels: a model named "t" must not replace the timestamp.
+  const seriesKeys = groups.map((_, index) => `s${index}`);
+  const groupKeys = new Map(groups.map((key, index) => [key, seriesKeys[index]]));
+  const remainderKey = `s${groups.length}`;
+  if (seriesTotals.size > groups.length) {
+    series.push(series.includes('other') ? 'other (remaining)' : 'other');
+    seriesKeys.push(remainderKey);
+  }
   const byTime = new Map();
   for (const row of rows) {
-    const key = row.k ?? noneLabel;
-    const label = series.includes(key) ? key : 'other';
+    const key = groupKeys.get(row.k) ?? remainderKey;
     if (!byTime.has(row.t)) byTime.set(row.t, { t: row.t });
-    byTime.get(row.t)[label] = (byTime.get(row.t)[label] ?? 0) + row.n;
+    byTime.get(row.t)[key] = (byTime.get(row.t)[key] ?? 0) + row.n;
   }
-  return { mode: 'timechart', by: pipe.by, spanMs: pipe.spanMs, series: [...series, ...(seriesTotals.size > 8 ? ['other'] : [])], rows: [...byTime.values()] };
+  return { mode: 'timechart', by: pipe.by, spanMs: pipe.spanMs, series, seriesKeys, rows: [...byTime.values()] };
 }
 
 function facet(db, parsed, range, field, column, limit) {
@@ -328,6 +347,12 @@ function facetFromMatches(db, column, limit) {
     .all().filter((row) => row.k !== null && row.k !== '').map((row) => ({ value: String(row.k), count: row.n }));
 }
 
+function boundedInteger(value, fallback, minimum, maximum) {
+  const number = Number(value);
+  const finite = Number.isFinite(number) ? number : fallback;
+  return Math.trunc(Math.min(Math.max(finite || fallback, minimum), maximum));
+}
+
 /**
  * Run one search against the evidence db (node:sqlite handle).
  * Events mode returns hits + facets + histogram + summary; a pipe
@@ -340,8 +365,8 @@ export function runSearch(db, { q = '', fromMs = null, toMs = null, limit = 50, 
 
   const scoped = materialize(db, parsed, range);
   const MATCHED = 'FROM _raytace_m m JOIN search_events se ON se.rowid = m.rid';
-  const boundedLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
-  const boundedOffset = Math.max(Number(offset) || 0, 0);
+  const boundedLimit = boundedInteger(limit, 50, 1, 200);
+  const boundedOffset = boundedInteger(offset, 0, 0, Number.MAX_SAFE_INTEGER);
   const total = db.prepare('SELECT COUNT(*) AS n FROM _raytace_m').get().n;
   const snippetJoin = scoped.hasText ? 'JOIN search_fts ON search_fts.rowid = se.rowid AND search_fts MATCH ?' : '';
   const snippet = scoped.hasText ? `snippet(search_fts, -1, '[', ']', '…', 18) AS snippet,` : '';
@@ -387,6 +412,7 @@ export function runSearch(db, { q = '', fromMs = null, toMs = null, limit = 50, 
     mode: 'events', query: q, errors: parsed.errors, total,
     limit: boundedLimit, offset: boundedOffset, hits,
     summary: { total: summaryRow.total, failed: summaryRow.failed ?? 0, mismatched: summaryRow.mismatched ?? 0, http_errors: summaryRow.http_errors ?? 0 },
+    histogramBucketMs: bucketMs,
     histogram: histogram.map((row) => ({ t: row.t, total: row.total, failed: row.failed ?? 0 })),
     facets: {
       outcome: facetFor('outcome', 'se.outcome', 5),
@@ -410,7 +436,7 @@ export function topFailureSignatures(db, { fromMs = null, toMs = null, limit = 2
       (SELECT turn_id FROM search_events s2 WHERE s2.failure_signature = se.failure_signature ORDER BY s2.ts_ms DESC LIMIT 1) AS sample_turn,
       (SELECT external_call_id FROM search_events s2 WHERE s2.failure_signature = se.failure_signature ORDER BY s2.ts_ms DESC LIMIT 1) AS sample_call
     FROM search_events se WHERE ${clauses.join(' AND ')} GROUP BY failure_signature ORDER BY count DESC LIMIT ?`)
-    .all(...params, Math.min(Math.max(Number(limit) || 20, 1), 100));
+    .all(...params, boundedInteger(limit, 20, 1, 100));
   return rows.map((row) => ({ ...row,
     tools: (row.tools ?? '').split(',').filter(Boolean).slice(0, 4),
     exit_codes: (row.exit_codes ?? '').split(',').filter(Boolean).slice(0, 4),
