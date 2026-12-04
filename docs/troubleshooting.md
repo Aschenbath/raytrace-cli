@@ -97,13 +97,20 @@ latest log lines for download progress or a concrete network error; a quiet
 terminal alone does not mean setup failed. Slow networks can take longer than
 the usual few minutes.
 
-VM creation, startup and provisioning print a status update every ten seconds,
-including elapsed time and the latest VM log line. Updates distinguish new log
-output, how long no new output has arrived, and a step that has not written any
-output yet. Download progress that overwrites a terminal line is shown as its
+Lima's download prints received MiB every ten seconds, with a percentage when
+the server provides its size and the time since the last data arrived. It has
+a five-minute network timeout. Extracting the archive has a one-minute timeout.
+
+VM creation, startup, setup-file copying and provisioning print a status update
+every ten seconds, including elapsed time and the latest VM log line. Updates
+distinguish new log output, how long no new output has arrived, and a step that
+has not written any output yet. Download progress that overwrites a terminal line is shown as its
 latest frame. Each step has a thirty-minute timeout. A failed or timed-out step
 prints only that attempt's recent output, the full log path and the
 `raytrace doctor` command; earlier attempts remain in the full log.
+The shorter setup commands (status, setup marker and viewer-token updates) have
+a one-minute timeout and include the log path and `raytrace doctor` on failure.
+Host prerequisite and Lima version probes stop after ten seconds.
 
 After fixing the reported problem, retry the same command: it starts a cleanly
 stopped VM and reruns unfinished RayTrace provisioning. This does not repair a
