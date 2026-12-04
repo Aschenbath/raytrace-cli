@@ -98,11 +98,17 @@ terminal alone does not mean setup failed. Slow networks can take longer than
 the usual few minutes.
 
 VM creation, startup and provisioning print a status update every ten seconds,
-including elapsed time and the latest VM log line. Each step has a thirty-minute
-timeout. A failed or timed-out step prints its recent output, full log path and
-the `raytrace doctor` command. After fixing the reported problem, retry the same
-command: it reuses the existing VM and repeats unfinished provisioning. The
-timeout does not delete the VM or local sandboxes.
+including elapsed time and the latest VM log line. Updates distinguish new log
+output, how long no new output has arrived, and a step that has not written any
+output yet. Download progress that overwrites a terminal line is shown as its
+latest frame. Each step has a thirty-minute timeout. A failed or timed-out step
+prints only that attempt's recent output, the full log path and the
+`raytrace doctor` command; earlier attempts remain in the full log.
+
+After fixing the reported problem, retry the same command: it starts a cleanly
+stopped VM and reruns unfinished RayTrace provisioning. This does not repair a
+broken Lima VM or rerun failed Lima system provisioning; see the reset guidance
+below for those cases. A timeout does not delete the VM or local sandboxes.
 
 If the download fails, check that your network can reach GitHub releases and
 the image/package URLs named in the log, then retry `raytrace sandbox create
